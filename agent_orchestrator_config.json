@@ -1,0 +1,26 @@
+{
+  "auto_commit": false,
+  "roles": {
+    "worker": {
+      "model": "gpt-6-luna",
+      "reasoning_effort": "medium"
+    },
+    "working_reviewer": {
+      "model": "gpt-6.1-terra",
+      "reasoning_effort": "medium"
+    },
+    "independent_reviewer": {
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "coordinator": {
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    }
+  },
+  "initial_rework_by": "worker",
+  "max_worker_loops": 2,
+  "max_reviewer_loops": 2,
+  "tasks_per_session": 5,
+  "task_group_sessions": []
+}
