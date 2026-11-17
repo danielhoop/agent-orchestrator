@@ -27,6 +27,8 @@ python agent_orchestrator.py --project-dir C:\path\to\project --status
 
 The scan displays discovered tasks and records their filenames, statuses, and initial sort keys in `tasks.json` under the configured history directory. Check that the list and statuses match the plan. Initially, tasks are ordered by filename prefix; the saved `sort_key` can be adjusted independently afterwards. The scan does not start agents. Run it again after adding task files to refresh the list. Existing completion information is taken from the saved history and completion record; a scan alone does not establish that an existing implementation is complete.
 
+To record partially completed work, set a task's `status` to `partial` in `tasks.json` and add a nonempty `remaining` string describing the work still needed. A partial task is eligible for selection in sort order, and its description is provided to the worker. Existing active or completed per-task state takes precedence; inspect that history before changing its status. A partial status takes precedence over the completion record until the task finishes.
+
 Once the list is correct, start with `python agent_orchestrator.py --project-dir C:\path\to\project --max-tasks 1`, or resume a task shown as running or stopped with `python agent_orchestrator.py resume 026 --project-dir C:\path\to\project` (using its ID).
 
 ## Commands
@@ -48,8 +50,15 @@ The first command scans and displays the task list without starting agents. The 
 | `--codex PATH` | Select the Codex executable. Default: `codex` on PATH. |
 | `--completed-file PATH` | Override the completion record path. |
 | `--max-tasks N` | Stop after N completed tasks. |
+| `--skip-partial` | Continue from the first `not_started` task in saved queue order and skip `partial` tasks for this run. Combine with `--max-tasks 1` to run only that task. |
+| `--allow-partial-dependencies` | In dependency mode, let tasks marked `partial` satisfy prerequisites for this run. |
+| `--schedule fixed\|dependencies` | Override the configured scheduling mode for this invocation. |
 | `--status` | Scan and display the inventory without running agents. |
 | `resume ID` | Resume a particular interrupted or stopped task. |
+
+`--skip-partial` leaves partial tasks and their `remaining` notes in the inventory. Running or stopped tasks still follow the usual recovery rules. If a coordinator switch targets a partial task, the runner keeps the switch pending and asks you to rerun without `--skip-partial`.
+
+In dependency mode, add a `depends` array of direct prerequisite IDs to each task in `tasks.json`. For example, `"depends": ["026", "027"]` on task `025` means both tasks must finish before `025` can run by default. A missing or empty array means there are no prerequisites. The runner rejects unknown IDs, duplicates, and cycles. It uses the saved sort order to choose among ready tasks. Combine `--allow-partial-dependencies` with `--skip-partial` to run unstarted tasks whose prerequisites are finished or partial. The partial tasks retain their status and remaining-work notes. Set `"schedule": "dependencies"` in the migration's config to apply dependency mode to runs and explicit resumes.
 
 The path options also accept underscore spellings, for example `--project_dir`. Paths in the config or on the command line can be absolute. A relative `project_dir` is resolved from the current terminal directory; relative task and history directories are resolved from the project directory. If omitted, `project_dir` is the current directory, `task_dir` is `project_dir/tasks`, and `orch_history_dir` is `project_dir/.orchestrator-history`. The supplied file is a template; set task_dir when your tasks are elsewhere.
 
@@ -62,6 +71,7 @@ Use the supplied `agent_orchestrator_config.json` as a starting point. Its field
 | Field | Purpose |
 | --- | --- |
 | `project_dir`, `task_dir`, `orch_history_dir`, `completed_file` | Working directory, task files, saved history, and completion record. |
+| `schedule` | `fixed` (default) follows saved queue order. `dependencies` selects tasks whose direct prerequisites are finished. |
 | `roles` | Model and `reasoning_effort` for `worker`, `working_reviewer`, `independent_reviewer`, and `coordinator`. |
 | `initial_rework_by` | `worker` or `working_reviewer`: who addresses the working reviewer's initial findings. |
 | `max_worker_loops` | Maximum correction cycles after the working review. |
@@ -92,7 +102,13 @@ The initial implementation and review do not count as correction cycles. `max_wo
 
 ### Coordination and task order
 
-The coordinator has read-only filesystem access and uses a local MCP server to insert tasks and record decisions. Insertions create a task file and place it before a specified task without renaming existing files. A journal makes retries with the same request ID idempotent. Inserted tasks get individual role sessions when explicit groups are configured. Python applies the recorded tool decision, rather than the coordinator's final prose.
+The coordinator has read-only filesystem access and uses a local Model Context Protocol (MCP) server over standard input and output to insert tasks, reorder the queue, and record decisions. Insertions create a task file and place it before a specified task without renaming existing files. Inserted tasks get individual role sessions when explicit groups are configured.
+
+The `reorder_task` tool accepts `request_id`, `task`, `before_task`, and `reason`. Both task IDs must be queued (`not_started` or `partial`). It moves the first task immediately before the second in the queue and saves the new order in `tasks.json`. A journal records the reason and prevents a retry of a completed request from undoing later changes. In dependency mode, the new order breaks ties among ready tasks.
+
+The coordinator can call `set_dependencies` with `task`, `depends`, and `reason` to replace an unfinished task’s direct prerequisites, including its own. Send an empty array to clear them. The tool validates the graph before saving, and the coordinator still calls `decide` to resolve the checkpoint.
+
+The runner applies the recorded MCP decision. Workers and reviewers report their status and findings in their Codex CLI responses.
 
 An agent can request a decision; blocked responses and exhausted review limits also trigger a coordinator checkpoint. One continuation is allowed per task before a further checkpoint stops for user input. The coordinator can resume another task, leaving the original stopped for review. Pending switches survive restarts; circular or nested switches stop for inspection.
 

@@ -1,4 +1,4 @@
-"""Local stdio MCP tools for coordinator decisions and durable task insertion."""
+"""Local stdio MCP tools for coordinator decisions and queue changes."""
 import hashlib
 import json
 from pathlib import Path
@@ -6,7 +6,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from agent_orchestrator import inventory, save, save_inventory, task_id
+from agent_orchestrator import dependency_graph, inventory, save, save_inventory, task_id
 
 
 def schema(properties, required):
@@ -17,9 +17,49 @@ TEXT = {'type': 'string', 'minLength': 1}
 TOOLS = [
     {'name': 'insert_task', 'description': 'Create a task and insert it before an existing task. Reuse request_id when retrying.',
      'inputSchema': schema({'request_id': TEXT, 'title': TEXT, 'instructions': TEXT, 'before_task': TEXT}, ['request_id', 'title', 'instructions', 'before_task'])},
+    {'name': 'reorder_task', 'description': 'Move a queued task immediately before another queued task. Both must be not_started or partial. Reuse request_id when retrying.',
+     'inputSchema': schema({'request_id': TEXT, 'task': TEXT, 'before_task': TEXT, 'reason': TEXT},
+                           ['request_id', 'task', 'before_task', 'reason'])},
+    {'name': 'set_dependencies', 'description': 'Replace an unfinished task’s direct prerequisite IDs. Use an empty list to clear them. Fix dependencies before deciding whether to continue or switch tasks.',
+     'inputSchema': schema({'task': TEXT, 'depends': {'type': 'array', 'items': TEXT}, 'reason': TEXT},
+                           ['task', 'depends', 'reason'])},
     {'name': 'decide', 'description': 'Record exactly one coordinator decision for this checkpoint.',
      'inputSchema': schema({'action': {'type': 'string', 'enum': ['CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP', 'RESUME']}, 'task': {'type': 'string'}, 'reason': TEXT}, ['action', 'reason'])},
 ]
+
+
+def reorder_task(base, folder, entries, arguments):
+    key = hashlib.sha256(arguments['request_id'].encode()).hexdigest()
+    journal = base / 'reorders' / (key + '.json')
+    if journal.exists():
+        operation = json.loads(journal.read_text(encoding='utf-8'))
+        if operation['arguments'] != arguments:
+            raise ValueError('request_id was already used for different reorder arguments')
+        if operation['status'] == 'completed':
+            return operation['result']
+
+    queued = [entry for entry in entries if entry['status'] in ('not_started', 'partial')]
+    by_id = {task_id(entry['id']): entry for entry in queued}
+    source = by_id.get(task_id(arguments['task']))
+    target = by_id.get(task_id(arguments['before_task']))
+    if source is None or target is None:
+        raise ValueError('Reordering requires two queued tasks (not_started or partial)')
+    if source is target:
+        raise ValueError('Cannot move a task before itself')
+
+    result = {'task': source['id'], 'before_task': target['id']}
+    operation = {'arguments': arguments, 'result': result, 'status': 'prepared'}
+    save(journal, operation)
+    queued.remove(source)
+    queued.insert(queued.index(target), source)
+    reordered = iter(queued)
+    entries = [next(reordered) if entry['status'] in ('not_started', 'partial') else entry for entry in entries]
+    for index, entry in enumerate(entries, 1):
+        entry['sort_key'] = index * 1000
+    save_inventory(base, folder, entries)
+    operation['status'] = 'completed'
+    save(journal, operation)
+    return result
 
 
 def handle(context, name, arguments):
@@ -33,8 +73,23 @@ def handle(context, name, arguments):
     spec = definition['inputSchema']
     if set(arguments) - set(spec['properties']) or set(spec['required']) - set(arguments):
         raise ValueError('Unexpected or missing arguments')
-    if any(not isinstance(value, str) or not value.strip() for value in arguments.values()):
+    if any(not isinstance(value, str) or not value.strip() for key, value in arguments.items() if key != 'depends'):
         raise ValueError('Arguments must be nonempty strings')
+    if name == 'set_dependencies':
+        identifier = task_id(arguments['task'])
+        task = next((entry for entry in entries if task_id(entry['id']) == identifier), None)
+        if task is None or task['status'] == 'finished':
+            raise ValueError('set_dependencies requires an existing unfinished task')
+        previous = task.get('depends', [])
+        task['depends'] = arguments['depends']
+        dependency_graph(entries)
+        result = {'task': task['id'], 'depends': task['depends']}
+        if previous != task['depends']:
+            change = {**result, 'previous': previous, 'reason': arguments['reason']}
+            key = hashlib.sha256(json.dumps(change, sort_keys=True).encode()).hexdigest()
+            save(history / 'dependency-edits' / (key + '.json'), change)
+        save_inventory(base, folder, entries)
+        return result
     if name == 'decide':
         action = arguments['action']
         if action not in ('CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP', 'RESUME'):
@@ -52,6 +107,8 @@ def handle(context, name, arguments):
             raise ValueError('A different decision has already been recorded')
         save(path, result)
         return result
+    if name == 'reorder_task':
+        return reorder_task(base, folder, entries, arguments)
     key = hashlib.sha256(arguments['request_id'].encode()).hexdigest()
     journal = base / 'insertions' / (key + '.json')
     if journal.exists():

@@ -14,6 +14,10 @@ import agent_orchestrator as runner
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_directory_hash_normalizes_path_separators(self):
+        self.assertEqual(runner.directory_hash(r'C:\projects\tasks'),
+                         runner.directory_hash('C:/projects/tasks'))
+
     def test_default_completion_path_is_saved_and_reused(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

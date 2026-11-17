@@ -13,7 +13,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'internal'))
 from orchestrator_tools import handle
-from agent_orchestrator import ROOT, configuration, executable_command, inventory, save, execute_task
+from agent_orchestrator import ROOT, configuration, executable_command, inventory, save, save_inventory, execute_task
 
 
 @contextmanager
@@ -42,7 +42,19 @@ def main():
         args = {'request_id': 'verification', 'title': 'Prerequisite', 'instructions': 'Document the example.', 'before_task': '001'}
         first = handle(context, 'insert_task', args)
         assert handle(context, 'insert_task', args) == first
-        _, entries = inventory(tasks, Path(config['orch_history_dir']))
+        history_root = Path(config['orch_history_dir'])
+        base, entries = inventory(tasks, history_root)
+        assert [entry['id'] for entry in entries] == ['002', '001']
+        entries[1].update(status='partial', remaining='Verify the example.')
+        save_inventory(base, tasks, entries)
+        move = {'request_id': 'move-1', 'task': '1', 'before_task': '002', 'reason': 'Verify partial work first'}
+        moved = handle(context, 'reorder_task', move)
+        _, entries = inventory(tasks, history_root)
+        assert [entry['id'] for entry in entries] == ['001', '002']
+        assert entries[0]['status'] == 'partial' and entries[0]['remaining'] == 'Verify the example.'
+        handle(context, 'reorder_task', {**move, 'request_id': 'move-2', 'task': '002', 'before_task': '001'})
+        assert handle(context, 'reorder_task', move) == moved
+        _, entries = inventory(tasks, history_root)
         assert [entry['id'] for entry in entries] == ['002', '001']
         assert handle(context, 'decide', {'action': 'RESUME', 'task': '002', 'reason': 'Verify routing'})['action'] == 'RESUME 002'
         print('Insertion, idempotency, ordering, and decision validation passed.', flush=True)

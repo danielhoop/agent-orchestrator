@@ -11,6 +11,7 @@ import subprocess
 import sys
 import shutil
 from contextlib import contextmanager
+from graphlib import CycleError, TopologicalSorter
 
 ROOT = Path(__file__).resolve().parent
 
@@ -42,11 +43,15 @@ class TaskSwitch(Exception):
         self.target = target
 
 
+def directory_hash(folder):
+    return hashlib.sha256(str(folder).replace('\\', '/').encode()).hexdigest()[:16]
+
+
 @contextmanager
 def runner_lock(config):
     folder = Path(config['task_dir']).resolve()
     root = Path(config['orch_history_dir']).resolve()
-    path = root / hashlib.sha256(str(folder).encode()).hexdigest()[:16] / 'runner.lock'
+    path = root / directory_hash(folder) / 'runner.lock'
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a+b') as stream:
         stream.write(b'0')
@@ -108,6 +113,32 @@ def task_id(value):
     return prefix + str(int(match.group(2)))
 
 
+def dependency_graph(entries, *, allow_partial_dependencies=False):
+    by_id = {task_id(entry['id']): entry for entry in entries}
+    graph = {}
+    for identifier, entry in by_id.items():
+        depends = entry.get('depends', [])
+        if not isinstance(depends, list) or any(not isinstance(item, str) for item in depends):
+            raise ValueError(f"Task {entry['id']} depends must be a list of task IDs")
+        prerequisites = [task_id(item) for item in depends]
+        if len(set(prerequisites)) != len(prerequisites):
+            raise ValueError(f"Task {entry['id']} has duplicate dependencies")
+        for prerequisite in prerequisites:
+            if prerequisite not in by_id:
+                raise ValueError(f"Task {entry['id']} depends on unknown task {prerequisite}")
+        graph[identifier] = prerequisites
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError as exc:
+        cycle = ' -> '.join(by_id[item]['id'] for item in exc.args[1])
+        raise ValueError(f'Dependency cycle: {cycle}') from exc
+    satisfied = ('finished', 'partial') if allow_partial_dependencies else ('finished',)
+    return {
+        identifier: [by_id[item]['id'] for item in prerequisites if by_id[item]['status'] not in satisfied]
+        for identifier, prerequisites in graph.items()
+    }
+
+
 def task_group(task, groups):
     match = re.match(r'^([a-zA-Z]*[0-9]+)-', task.name)
     if not match:
@@ -129,6 +160,8 @@ def save(path, data):
 
 def configuration(path):
     data = json.loads(path.read_text(encoding='utf-8-sig'))
+    if data.get('schedule', 'fixed') not in ('fixed', 'dependencies'):
+        raise ValueError('schedule must be fixed or dependencies')
     if type(data.get('auto_commit', False)) is not bool:
         raise ValueError('auto_commit must be true or false')
     for key in ('project_dir', 'task_dir', 'orch_history_dir', 'completed_file'):
@@ -188,6 +221,10 @@ def resolve_config(args):
     return config
 
 
+def scheduling_mode(args, config):
+    return getattr(args, 'schedule', None) or config.get('schedule', 'fixed')
+
+
 def parse_response(message, statuses=STATUSES):
     lines = message.splitlines()
     if lines and statuses is COORDINATOR_STATUSES and re.fullmatch(r'RESUME [a-zA-Z]*[0-9]+', lines[0]) and '\n'.join(lines[1:]).strip():
@@ -222,6 +259,7 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
                       '-c', 'mcp_servers.task_orchestrator.args=' + json.dumps([(ROOT / 'internal/orchestrator_tools.py').as_posix(), settings['tool_context']])]
     error_log = errors.open('w', encoding='utf-8')
     try:
+        print(f'\n[{role.replace("_", " ").title()}] Starting agent call', flush=True)
         process = subprocess.Popen(args, cwd=settings.get('project_dir', ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log,
                                    text=True, encoding='utf-8', errors='replace', bufsize=1)
         attempt['pid'] = process.pid
@@ -282,7 +320,8 @@ def invoke(command, role, prompt, config, registry, registry_path, history, phas
         context_path = history / 'tool-context.json'
         save(context_path, {'config': config, 'history': str(history), 'decision_path': str(decision_path)})
         settings['tool_context'] = context_path.as_posix()
-        prompt += '\nUse task_orchestrator tools to insert tasks if needed, then call decide exactly once. Your final prose is for humans only; Python will not parse it.'
+        prompt += ('\nUse task_orchestrator tools to insert or reorder queued tasks or set their direct prerequisites if needed, then call decide exactly once. '
+                   'Your final prose is for humans only; Python will not parse it.')
     try:
         result = previous if previous is not None else call(command, role, prompt, settings, registry, registry_path, history, phase)
     except CallFailed as exc:
@@ -313,7 +352,7 @@ def invoke(command, role, prompt, config, registry, registry_path, history, phas
 
 def execute_task(args, config, task, history_root):
     project = Path(config.get('project_dir', ROOT))
-    folder_key = hashlib.sha256(str(task.parent).encode()).hexdigest()[:16]
+    folder_key = directory_hash(task.parent)
     base = history_root / folder_key
     group = task_group(task, config.get('task_group_sessions', []))
     if group is None and config.get('task_group_sessions'):
@@ -341,13 +380,18 @@ def execute_task(args, config, task, history_root):
         saved_config['roles'].setdefault('coordinator', config['roles']['coordinator'])
         if 'completed_file' not in saved_config and 'completed_file' in config:
             saved_config['completed_file'] = config['completed_file']
-        if saved_config != config:
+        # Scheduling controls which tasks can start, independently of saved role sessions.
+        saved_config.pop('schedule', None)
+        if saved_config != {key: value for key, value in config.items() if key != 'schedule'}:
             raise RuntimeError('Configuration changed during this task; restore it before resuming')
     else:
         if config.get('auto_commit') and git_output('status', '--porcelain', '--untracked-files=all', project_dir=project):
             raise RuntimeError('auto_commit requires a clean working tree before starting a task')
         state = {'phase': 'implement', 'worker_loops': 0, 'reviewer_loops': 0, 'feedback': '', 'config': config}
-        if args.resume_task:
+        partial = next((item for item in inventory(task.parent, history_root, config.get('completed_file'))[1] if item['file'] == task.name and item['status'] == 'partial'), None)
+        if partial:
+            state['feedback'] = 'Existing work is partial. Preserve completed work. Remaining work: ' + partial['remaining']
+        elif args.resume_task:
             state['feedback'] = 'Existing work predates this runner. Inspect the working tree, task instructions, and recorded evidence before continuing; preserve completed work.'
         if not group:
             for role in ROLES:
@@ -369,7 +413,7 @@ def execute_task(args, config, task, history_root):
         'worker_fix': ('worker', 'Address the review findings and run appropriate tests.'),
         'reviewer_fix': ('working_reviewer', 'Address the review findings yourself and run appropriate tests.'),
         'independent_review': ('independent_reviewer', 'Independently inspect the actual changes against the task and acceptance criteria. Run appropriate tests. Do not modify implementation files. Do not approve unverified required work.'),
-        'coordinator': ('coordinator', 'Consider the reported issue and task requirements. Use insert_task for necessary tasks within the authorized project scope. Use decide to select CONTINUE_WORKER, CONTINUE_REVIEWER, STOP, or RESUME with a task number. Do not edit files directly. Stop if permission or a user scope decision is needed.'),
+        'coordinator': ('coordinator', 'Consider the reported issue and task requirements. Use insert_task for necessary tasks within the authorized project scope. Use reorder_task to adjust the queue after checking task prerequisites. Use decide to select CONTINUE_WORKER, CONTINUE_REVIEWER, STOP, or RESUME with a task number. Do not edit files directly. Stop if permission or a user scope decision is needed.'),
     }
     while state['phase'] not in ('done', 'stopped'):
         phase = state['phase']
@@ -430,6 +474,16 @@ def execute_task(args, config, task, history_root):
                 state['fix_origin'] = state.get('checkpoint_origin', 'working_review')
                 state['phase'] = 'worker_fix' if status == 'CONTINUE_WORKER' else 'reviewer_fix'
                 state['coordinator_interventions'] = state.get('coordinator_interventions', 0) + 1
+                if scheduling_mode(args, config) == 'dependencies':
+                    _, entries = inventory(task.parent, history_root, config.get('completed_file'))
+                    waiting = dependency_graph(
+                        entries, allow_partial_dependencies=getattr(args, 'allow_partial_dependencies', False)
+                    )
+                    unmet = waiting[task_id(task.name.split('-', 1)[0])]
+                    if unmet:
+                        phase = state['phase']
+                        state['phase'] = 'stopped'
+                        state['feedback'] += '\nWaiting for prerequisites: ' + ', '.join(unmet)
         elif status in ('BLOCKED', 'DECISION_REQUIRED'):
             state['checkpoint_origin'] = phase
             state['phase'] = 'stopped' if state.get('coordinator_interventions', 0) >= 1 else 'coordinator'
@@ -536,7 +590,7 @@ def inventory(folder, history_root, completed_file=None):
         tasks.append((match.group(1).casefold(), int(match.group(2)), path.name, path))
     tasks.sort()
     completed = completed_names(Path(completed_file), folder) if completed_file else completed_names(folder / '_completed.md', folder)
-    base = history_root / hashlib.sha256(str(folder).encode()).hexdigest()[:16]
+    base = history_root / directory_hash(folder)
     inventory_path = base / 'tasks.json'
     saved = json.loads(inventory_path.read_text(encoding='utf-8-sig')) if inventory_path.exists() else {}
     prior = {entry['file']: entry for entry in saved.get('tasks', [])}
@@ -550,13 +604,20 @@ def inventory(folder, history_root, completed_file=None):
         else:
             old = prior.get(path.name, {})
             phase = old.get('phase')
-            status = 'finished' if path.name in completed else old.get('status', 'not_started')
+            status = 'partial' if old.get('status') == 'partial' else 'finished' if path.name in completed else old.get('status', 'not_started')
         old = prior.get(path.name, {})
         sort_key = old.get('sort_key', len(entries) * 1000 + 1000)
         if type(sort_key) is not int:
             raise ValueError(f'Invalid sort_key for {path.name}; use an integer')
-        entries.append({'id': path.name.split('-', 1)[0], 'file': path.name,
-                        'sort_key': sort_key, 'status': status, 'phase': phase})
+        entry = {'id': path.name.split('-', 1)[0], 'file': path.name,
+                 'sort_key': sort_key, 'status': status, 'phase': phase}
+        if status != 'finished' and 'remaining' in old:
+            entry['remaining'] = old['remaining']
+        if 'depends' in old:
+            entry['depends'] = old['depends']
+        if status == 'partial' and (not isinstance(entry.get('remaining'), str) or not entry['remaining'].strip()):
+            raise ValueError(f'Partial task {path.name} requires a nonempty remaining description')
+        entries.append(entry)
     entries.sort(key=lambda entry: (entry['sort_key'], task_id(entry['id'])))
     return base, entries
 
@@ -578,6 +639,10 @@ def execute(args):
     if args.max_tasks is not None and args.max_tasks < 1:
         raise ValueError('--max-tasks must be positive')
     base, entries = inventory(folder, history_root, config.get('completed_file'))
+    use_dependencies = scheduling_mode(args, config) == 'dependencies'
+    allow_partial_dependencies = getattr(args, 'allow_partial_dependencies', False)
+    if use_dependencies:
+        dependency_graph(entries)
     data = save_inventory(base, folder, entries)
     groups = config.get('task_group_sessions', [])
     if groups:
@@ -592,6 +657,8 @@ def execute(args):
     if args.status:
         print(json.dumps(data, indent=2))
         return
+    skip_partial = getattr(args, 'skip_partial', False)
+    queued_statuses = ('not_started',) if skip_partial else ('not_started', 'partial')
     running = [entry for entry in entries if entry['status'] == 'running']
     stopped = [entry for entry in entries if entry['status'] == 'stopped']
     if len(running) > 1:
@@ -605,8 +672,15 @@ def execute(args):
         if saved_state.get('requested_resume'):
             pending.append((entry, saved_state['requested_resume']))
     if stopped and not args.resume_task and not pending:
-        raise RuntimeError(f"Task {stopped[0]['file']} is stopped; inspect its history before continuing")
+        task_history = base / Path(stopped[0]['file']).stem
+        raise RuntimeError(f"Task {stopped[0]['file']} is stopped; inspect its history before continuing\nHistory: {task_history}")
     def run_task(entry):
+        if use_dependencies:
+            _, current_entries = inventory(folder, history_root, config.get('completed_file'))
+            waiting = dependency_graph(current_entries, allow_partial_dependencies=allow_partial_dependencies)
+            unmet = waiting[task_id(entry['id'])]
+            if unmet:
+                raise RuntimeError(f"Task {entry['id']} is waiting for: {', '.join(unmet)}")
         try:
             execute_task(args, config, folder / entry['file'], history_root)
         finally:
@@ -625,6 +699,8 @@ def execute(args):
             if not matches:
                 raise RuntimeError(f'Coordinator requested an unknown task: {target}')
             current = matches[0]
+            if skip_partial and current['status'] == 'partial':
+                raise RuntimeError(f'Coordinator requested partial task {target}; rerun without --skip-partial to follow the recorded switch')
             if current['status'] != 'finished':
                 args.resume_task = current['id']
                 try:
@@ -659,9 +735,21 @@ def execute(args):
             run_switch(selected[0], switch.target)
         return
     while True:
-        candidates = [entry for entry in entries if entry['status'] == 'running'] or [entry for entry in entries if entry['status'] == 'not_started']
-        if not candidates or (args.max_tasks is not None and count >= args.max_tasks):
+        if args.max_tasks is not None and count >= args.max_tasks:
             break
+        candidates = [entry for entry in entries if entry['status'] == 'running'] or [
+            entry for entry in entries if entry['status'] in queued_statuses
+        ]
+        if not candidates:
+            break
+        if use_dependencies:
+            waiting = dependency_graph(entries, allow_partial_dependencies=allow_partial_dependencies)
+            ready = [entry for entry in candidates if not waiting[task_id(entry['id'])]]
+            if not ready:
+                examples = '; '.join(f"{entry['id']} waits for {', '.join(waiting[task_id(entry['id'])])}"
+                                     for entry in candidates[:5])
+                raise RuntimeError(f'No eligible tasks have all prerequisites finished. {examples}')
+            candidates = ready
         try:
             run_task(candidates[0])
         except TaskSwitch as switch:
@@ -683,10 +771,17 @@ def main():
     parser.add_argument('--orch-history-dir', '--orch_history_dir', dest='orch_history_dir', help='History directory (default: project_dir/.orchestrator-history)')
     parser.add_argument('--completed-file', '--completed_file', dest='completed_file', help='Completion record path (default: task_dir/_completed.md)')
     parser.add_argument('--max-tasks', type=int, help='Stop after this many completed tasks')
+    parser.add_argument('--skip-partial', action='store_true', help='Skip tasks marked partial when continuing the queue')
+    parser.add_argument('--allow-partial-dependencies', action='store_true',
+                        help='In dependency mode, let partial tasks satisfy prerequisites for this run')
+    parser.add_argument('--schedule', choices=('fixed', 'dependencies'),
+                        help='Override the config scheduling mode for this invocation')
     parser.add_argument('--status', action='store_true', help='Show the task inventory without running agents')
     args = parser.parse_args()
     if bool(args.action) != bool(args.resume_task):
         parser.error('Use resume TASK_NUMBER together')
+    if args.resume_task and args.skip_partial:
+        parser.error('--skip-partial continues the queue and cannot be used with resume TASK_NUMBER')
     try:
         args.resolved_config = resolve_config(args)
         with runner_lock(args.resolved_config):
