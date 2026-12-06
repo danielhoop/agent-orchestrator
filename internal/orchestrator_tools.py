@@ -122,6 +122,8 @@ def handle(context, name, arguments):
         number = max((int(re.search(r'\d+$', entry['id']).group()) for entry in entries), default=0) + 1
         identifier = f'{number:03d}'
         slug = re.sub(r'[^a-z0-9]+', '-', arguments['title'].lower()).strip('-')[:80] or 'task'
+        if slug == 'feedback' or slug.endswith('-feedback'):
+            slug += '-task'
         filename = identifier + '-' + slug + '.md'
         # Re-space the queue in the journal so publication can be replayed after interruption.
         index = entries.index(target)

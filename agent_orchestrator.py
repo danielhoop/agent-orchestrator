@@ -11,6 +11,8 @@ import subprocess
 import sys
 import shutil
 import threading
+import time
+import tempfile
 import uuid
 from copy import copy
 from contextlib import contextmanager
@@ -137,7 +139,8 @@ def executable_command(executable):
         raise ValueError(f'Codex executable not found: {executable}')
     path = Path(path)
     if os.name == 'nt' and path.suffix.lower() in ('.cmd', '.bat', '.ps1'):
-        script = path.parent / 'node_modules/@openai/codex/bin/codex.js'
+        package_root = path.parent.parent if path.parent.name.casefold() == '.bin' else path.parent / 'node_modules'
+        script = package_root / '@openai/codex/bin/codex.js'
         node = shutil.which('node')
         if not script.is_file() or not node:
             raise ValueError('Cannot resolve npm Codex launcher; specify the native codex.exe')
@@ -252,6 +255,22 @@ def dependency_graph(entries, *, allow_partial_dependencies=False):
         identifier: [by_id[item]['id'] for item in prerequisites if by_id[item]['status'] not in satisfied]
         for identifier, prerequisites in graph.items()
     }
+
+
+def eligible_tasks(entries, args, config):
+    statuses = ('not_started',) if getattr(args, 'skip_partial', False) else ('not_started', 'partial')
+    candidates = [entry for entry in entries if entry['status'] == 'running'] or [
+        entry for entry in entries if entry['status'] in statuses
+    ]
+    if candidates and scheduling_mode(args, config) == 'dependencies':
+        waiting = dependency_graph(entries, allow_partial_dependencies=getattr(args, 'allow_partial_dependencies', False))
+        ready = [entry for entry in candidates if not waiting[task_id(entry['id'])]]
+        if not ready:
+            examples = '; '.join(f"{entry['id']} waits for {', '.join(waiting[task_id(entry['id'])])}"
+                                 for entry in candidates[:5])
+            raise RuntimeError(f'No eligible tasks have all prerequisites finished. {examples}')
+        return ready
+    return candidates
 
 
 def task_group(task, groups):
@@ -496,6 +515,26 @@ def invoke(command, role, prompt, config, registry, registry_path, history, phas
     return parsed
 
 
+def recover_attempt(history, after, phase, role, registry):
+    paths = sorted(p for p in history.glob('[0-9][0-9][0-9][0-9]-attempt.json') if int(p.name[:4]) > after)
+    if not paths:
+        return None, None, False
+    attempts = [json.loads(p.read_text(encoding='utf-8-sig')) for p in paths]
+    attempt = attempts[-1]
+    retry_used = any(item.get('kind') == 'format_retry' for item in attempts)
+    if attempt['phase'] != phase or attempt['role'] != role:
+        raise RuntimeError('Interrupted attempt does not match saved task phase.')
+    if attempt['status'] == 'completed':
+        return attempt, attempt['response'], retry_used
+    if attempt.get('pid') and process_alive(attempt['pid']):
+        raise RuntimeError(f"Previous Codex process {attempt['pid']} may still be running; wait for it to exit before resuming")
+    session = registry['roles'].get(role)
+    session_id = attempt.get('session_id') or (session and session['id'])
+    if not session_id or not session or session['id'] != session_id:
+        raise RuntimeError('Interrupted invocation has no matching saved session; inspect history manually.')
+    return attempt, None, retry_used
+
+
 def execute_task(args, config, task, history_root):
     project = Path(config.get('project_dir', ROOT))
     folder_key = directory_hash(task.parent)
@@ -605,30 +644,10 @@ def execute_task(args, config, task, history_root):
         prompt += '\nPrevious findings:\n' + (state['feedback'] or '(none)')
         previous = None
         retry_used = False
-        if state.get('in_progress') and 'agent_result' not in state:
-            attempts = sorted(history.glob('[0-9][0-9][0-9][0-9]-attempt.json'))
-            attempts = [p for p in attempts if int(p.name[:4]) > state.get('attempt_after', 0)]
-            if not attempts:
-                # No attempt was recorded, so no subprocess could have been started.
-                attempt = None
-            else:
-                attempt = json.loads(attempts[-1].read_text(encoding='utf-8-sig'))
-                retry_used = any(json.loads(p.read_text(encoding='utf-8-sig')).get('kind') == 'format_retry' for p in attempts)
-            if attempt is None:
-                pass
-            elif attempt['phase'] != phase or attempt['role'] != role:
-                raise RuntimeError('Interrupted attempt does not match saved task phase.')
-            elif attempt['status'] == 'completed':
-                previous = attempt['response']
-            else:
-                if attempt.get('pid') and process_alive(attempt['pid']):
-                    raise RuntimeError(f"Previous Codex process {attempt['pid']} may still be running; wait for it to exit before resuming")
-                session = active_registry['roles'].get(role)
-                if not attempt.get('session_id') and session:
-                    # The registry is saved before the attempt receives the thread ID.
-                    attempt['session_id'] = session['id']
-                if not attempt.get('session_id') or not session or session['id'] != attempt['session_id']:
-                    raise RuntimeError('Interrupted invocation has no matching saved session; inspect history manually.')
+        if state.get('in_progress') and 'agent_result' not in state and not state.get('delivery'):
+            attempt, previous, retry_used = recover_attempt(
+                history, state.get('attempt_after', 0), phase, role, active_registry)
+            if attempt and attempt['status'] != 'completed':
                 prompt += '\nThe previous invocation was interrupted. Inspect the current working tree and prior work before continuing; do not repeat completed work.'
         elif not state.get('in_progress'):
             existing_attempts = list(history.glob('[0-9][0-9][0-9][0-9]-attempt.json'))
@@ -673,21 +692,18 @@ def execute_task(args, config, task, history_root):
                 control.persist()
             follow_prompt = (prompt + '\nUser guidance for this role follows. Incorporate it into your work and report the complete current outcome.\n' +
                              '\n'.join(f"[{m['id']}] {m['text']}" for m in delivery['messages']))
-            follow_previous = None
-            attempts = sorted(p for p in history.glob('[0-9][0-9][0-9][0-9]-attempt.json') if int(p.name[:4]) > delivery['attempt_after'])
-            if attempts:
-                attempt = json.loads(attempts[-1].read_text(encoding='utf-8-sig'))
-                if attempt['status'] == 'completed':
-                    follow_previous = attempt['response']
-                else:
-                    if attempt.get('pid') and process_alive(attempt['pid']):
-                        raise RuntimeError('Previous delivery process may still be running; wait before resuming')
+            if 'result' in delivery:
+                status, detail = delivery['result']
+            else:
+                attempt, follow_previous, follow_retry_used = recover_attempt(
+                    history, delivery['attempt_after'], phase, role, active_registry)
+                if attempt and attempt['status'] != 'completed':
                     follow_prompt += '\nThe previous delivery was interrupted. Inspect prior work and apply the guidance; do not repeat completed work.'
                     if role == 'coordinator':
-                        delivery['decision_retry'] = int(attempts[-1].name[:4])
+                        delivery['decision_retry'] = max(int(p.name[:4]) for p in history.glob('[0-9][0-9][0-9][0-9]-attempt.json'))
                         save(state_path, state)
-            status, detail = invoke(command, role, follow_prompt, config, active_registry, active_registry_path, history, phase,
-                                    follow_previous, decision_suffix='-message-' + delivery['ids'][0] + (('-retry-' + str(delivery['decision_retry'])) if delivery.get('decision_retry') else ''))
+                status, detail = invoke(command, role, follow_prompt, config, active_registry, active_registry_path, history, phase,
+                                        follow_previous, follow_retry_used, decision_suffix='-message-' + delivery['ids'][0] + (('-retry-' + str(delivery['decision_retry'])) if delivery.get('decision_retry') else ''))
             state['agent_result'] = [status, detail]
             # Persist result before marking delivery complete, so recovery never loses it.
             delivery['result'] = [status, detail]
@@ -700,83 +716,85 @@ def execute_task(args, config, task, history_root):
                 control.persist()
             del state['delivery']
             save(state_path, state)
-        status, detail = state['agent_result']
-        with control.lock:
-            if control.data.get('pause'):
-                save(state_path, state)
-                print(f'Paused after {role}; resume task {task.name}. History: {history}', flush=True)
-                control.role = None
-                control.lock.release()
-                raise PauseRequested()
-        state.pop('agent_result', None)
-        state['in_progress'] = False
-        state['feedback'] = detail
-        if phase == 'coordinator':
-            if status == 'STOP':
-                state['phase'] = 'stopped'
-            elif status.startswith('RESUME '):
-                state['phase'] = 'stopped'
-                state['requested_resume'] = status.split(' ', 1)[1]
-            else:
-                state['fix_origin'] = state.get('checkpoint_origin', 'working_review')
-                state['phase'] = 'worker_fix' if status == 'CONTINUE_WORKER' else 'reviewer_fix'
-                state['coordinator_interventions'] = state.get('coordinator_interventions', 0) + 1
-                if scheduling_mode(args, config) == 'dependencies':
-                    _, entries = inventory(task.parent, history_root, config.get('completed_file'))
-                    waiting = dependency_graph(
-                        entries, allow_partial_dependencies=getattr(args, 'allow_partial_dependencies', False)
-                    )
-                    unmet = waiting[task_id(task.name.split('-', 1)[0])]
-                    if unmet:
-                        phase = state['phase']
-                        state['phase'] = 'stopped'
-                        state['feedback'] += '\nWaiting for prerequisites: ' + ', '.join(unmet)
-        elif status in ('BLOCKED', 'DECISION_REQUIRED'):
-            state['checkpoint_origin'] = phase
-            state['phase'] = 'stopped' if state.get('coordinator_interventions', 0) >= 1 else 'coordinator'
-        elif phase in ('implement', 'worker_fix', 'reviewer_fix'):
-            state['phase'] = ('independent_review' if state.get('fix_origin') == 'independent_review' and phase in ('worker_fix', 'reviewer_fix') else 'working_review') if status == 'PASS' else 'stopped'
-        elif phase == 'working_review':
-            if status == 'PASS':
-                state['phase'] = 'independent_review'
-            elif state['worker_loops'] >= config['max_worker_loops']:
+        try:
+            status, detail = state['agent_result']
+            with control.lock:
+                if control.data.get('pause'):
+                    save(state_path, state)
+                    print(f'Paused after {role}; resume task {task.name}. History: {history}', flush=True)
+                    control.role = None
+                    raise PauseRequested()
+            state.pop('agent_result', None)
+            state['in_progress'] = False
+            state['feedback'] = detail
+            if phase == 'coordinator':
+                state.pop('requested_resume', None)
+                if status == 'STOP':
+                    state['phase'] = 'stopped'
+                elif status.startswith('RESUME '):
+                    state['phase'] = 'stopped'
+                    state['requested_resume'] = status.split(' ', 1)[1]
+                else:
+                    state['fix_origin'] = state.get('checkpoint_origin', 'working_review')
+                    state['phase'] = 'worker_fix' if status == 'CONTINUE_WORKER' else 'reviewer_fix'
+                    state['coordinator_interventions'] = state.get('coordinator_interventions', 0) + 1
+                    if scheduling_mode(args, config) == 'dependencies':
+                        _, entries = inventory(task.parent, history_root, config.get('completed_file'))
+                        waiting = dependency_graph(
+                            entries, allow_partial_dependencies=getattr(args, 'allow_partial_dependencies', False)
+                        )
+                        unmet = waiting[task_id(task.name.split('-', 1)[0])]
+                        if unmet:
+                            phase = state['phase']
+                            state['phase'] = 'stopped'
+                            state['feedback'] += '\nWaiting for prerequisites: ' + ', '.join(unmet)
+            elif status in ('BLOCKED', 'DECISION_REQUIRED'):
                 state['checkpoint_origin'] = phase
-                state['feedback'] = 'Working review cycle limit reached. Findings:\n' + detail
                 state['phase'] = 'stopped' if state.get('coordinator_interventions', 0) >= 1 else 'coordinator'
+            elif phase in ('implement', 'worker_fix', 'reviewer_fix'):
+                state['phase'] = ('independent_review' if state.get('fix_origin') == 'independent_review' and phase in ('worker_fix', 'reviewer_fix') else 'working_review') if status == 'PASS' else 'stopped'
+            elif phase == 'working_review':
+                if status == 'PASS':
+                    state['phase'] = 'independent_review'
+                elif state['worker_loops'] >= config['max_worker_loops']:
+                    state['checkpoint_origin'] = phase
+                    state['feedback'] = 'Working review cycle limit reached. Findings:\n' + detail
+                    state['phase'] = 'stopped' if state.get('coordinator_interventions', 0) >= 1 else 'coordinator'
+                else:
+                    state['worker_loops'] += 1
+                    state['fix_origin'] = phase
+                    state['phase'] = 'worker_fix' if config['initial_rework_by'] == 'worker' else 'reviewer_fix'
             else:
-                state['worker_loops'] += 1
-                state['fix_origin'] = phase
-                state['phase'] = 'worker_fix' if config['initial_rework_by'] == 'worker' else 'reviewer_fix'
-        else:
-            if status == 'PASS':
-                state['phase'] = 'done'
-            elif state['reviewer_loops'] >= config['max_reviewer_loops']:
-                state['checkpoint_origin'] = phase
-                state['feedback'] = 'Independent review cycle limit reached. Findings:\n' + detail
-                state['phase'] = 'stopped' if state.get('coordinator_interventions', 0) >= 1 else 'coordinator'
-            else:
-                state['reviewer_loops'] += 1
-                state['fix_origin'] = phase
-                state['phase'] = 'reviewer_fix'
-        if state['phase'] == 'done':
-            completed_path = Path(config.get('completed_file', task.parent / '_completed.md'))
-            record_completion(completed_path, task.parent, task.name)
-            if config.get('auto_commit'):
-                marker = 'Orchestrator-Task: ' + str(task)
-                if marker not in git_output('log', '-1', '--format=%B', project_dir=project):
-                    subprocess.run(['git', 'add', '-A'], cwd=project, check=True)
-                    subprocess.run(['git', 'commit', '-m', f'Complete task {task.stem}', '-m', marker], cwd=project, check=True)
-            counted = registry.setdefault('counted_tasks', [])
-            if task.name not in counted:
-                counted.append(task.name)
-                for session in registry['roles'].values():
-                    session['tasks'] += 1
-                save(registry_path, registry)
-        if state['phase'] == 'stopped':
-            state['stopped_phase'] = phase
-        save(state_path, state)
-        control.role = None
-        control.lock.release()
+                if status == 'PASS':
+                    state['phase'] = 'done'
+                elif state['reviewer_loops'] >= config['max_reviewer_loops']:
+                    state['checkpoint_origin'] = phase
+                    state['feedback'] = 'Independent review cycle limit reached. Findings:\n' + detail
+                    state['phase'] = 'stopped' if state.get('coordinator_interventions', 0) >= 1 else 'coordinator'
+                else:
+                    state['reviewer_loops'] += 1
+                    state['fix_origin'] = phase
+                    state['phase'] = 'reviewer_fix'
+            if state['phase'] == 'done':
+                completed_path = Path(config.get('completed_file', task.parent / '_completed.md'))
+                record_completion(completed_path, task.parent, task.name)
+                if config.get('auto_commit'):
+                    marker = 'Orchestrator-Task: ' + str(task)
+                    if marker not in git_output('log', '-1', '--format=%B', project_dir=project):
+                        subprocess.run(['git', 'add', '-A'], cwd=project, check=True)
+                        subprocess.run(['git', 'commit', '-m', f'Complete task {task.stem}', '-m', marker], cwd=project, check=True)
+                counted = registry.setdefault('counted_tasks', [])
+                if task.name not in counted:
+                    counted.append(task.name)
+                    for session in registry['roles'].values():
+                        session['tasks'] += 1
+                    save(registry_path, registry)
+            if state['phase'] == 'stopped':
+                state['stopped_phase'] = phase
+            save(state_path, state)
+            control.role = None
+        finally:
+            control.lock.release()
         print(f"Phase {phase}: {status}; next: {state['phase']}", flush=True)
     if state['phase'] == 'stopped':
         if state.get('requested_resume'):
@@ -809,6 +827,35 @@ def completed_names(path, folder):
 
 
 def record_completion(path, folder, name):
+    # Completion files may be shared by runners with different task directories.
+    key = hashlib.sha256(os.path.normcase(str(path.resolve())).encode()).hexdigest()
+    lock_path = Path(tempfile.gettempdir()) / f'agent-orchestrator-completion-{key}.lock'
+    with lock_path.open('a+b') as stream:
+        stream.write(b'0')
+        stream.flush()
+        stream.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            _record_completion(path, folder, name)
+        finally:
+            stream.seek(0)
+            if os.name == 'nt':
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def _record_completion(path, folder, name):
     if path.suffix.casefold() != '.json':
         names = completed_names(path, folder)
         names.add(name)
@@ -887,6 +934,12 @@ def execute(args):
         save(args.config_path, config)
     if args.max_tasks is not None and args.max_tasks < 1:
         raise ValueError('--max-tasks must be positive')
+    insertion_dir = history_root / directory_hash(folder) / 'insertions'
+    for journal in insertion_dir.glob('*.json'):
+        operation = json.loads(journal.read_text(encoding='utf-8'))
+        if operation.get('status') == 'prepared':
+            from internal.orchestrator_tools import handle
+            handle({'config': config, 'history': str(insertion_dir.parent)}, 'insert_task', operation['arguments'])
     base, entries = inventory(folder, history_root, config.get('completed_file'))
     use_dependencies = scheduling_mode(args, config) == 'dependencies'
     allow_partial_dependencies = getattr(args, 'allow_partial_dependencies', False)
@@ -898,7 +951,7 @@ def execute(args):
         grouped = {task_id(item) for group in groups for item in group}
         for journal in (base / 'insertions').glob('*.json'):
             inserted = json.loads(journal.read_text(encoding='utf-8'))
-            if inserted.get('status') == 'completed':
+            if inserted.get('status') in ('prepared', 'completed') and (folder / inserted['file']).exists():
                 grouped.add(task_id(inserted['id']))
         missing = [entry['id'] for entry in entries if task_id(entry['id']) not in grouped and entry['status'] != 'finished']
         if missing:
@@ -907,7 +960,6 @@ def execute(args):
         print(json.dumps(data, indent=2))
         return
     skip_partial = getattr(args, 'skip_partial', False)
-    queued_statuses = ('not_started',) if skip_partial else ('not_started', 'partial')
     running = [entry for entry in entries if entry['status'] == 'running']
     stopped = [entry for entry in entries if entry['status'] == 'stopped']
     if len(running) > 1:
@@ -952,6 +1004,7 @@ def execute(args):
                 raise RuntimeError(f'Coordinator requested partial task {target}; rerun without --skip-partial to follow the recorded switch')
             if current['status'] != 'finished':
                 args.resume_task = current['id']
+                args.requested_role = None
                 try:
                     run_task(current)
                 except TaskSwitch:
@@ -986,19 +1039,9 @@ def execute(args):
     while True:
         if args.max_tasks is not None and count >= args.max_tasks:
             break
-        candidates = [entry for entry in entries if entry['status'] == 'running'] or [
-            entry for entry in entries if entry['status'] in queued_statuses
-        ]
+        candidates = eligible_tasks(entries, args, config)
         if not candidates:
             break
-        if use_dependencies:
-            waiting = dependency_graph(entries, allow_partial_dependencies=allow_partial_dependencies)
-            ready = [entry for entry in candidates if not waiting[task_id(entry['id'])]]
-            if not ready:
-                examples = '; '.join(f"{entry['id']} waits for {', '.join(waiting[task_id(entry['id'])])}"
-                                     for entry in candidates[:5])
-                raise RuntimeError(f'No eligible tasks have all prerequisites finished. {examples}')
-            candidates = ready
         try:
             run_task(candidates[0])
         except TaskSwitch as switch:
@@ -1084,7 +1127,7 @@ def interactive_console(args, config):
             else:
                 matches = [entry for entry in entries if entry['status'] in ('running', 'stopped')]
                 if not matches:
-                    matches = [entry for entry in entries if entry['status'] in ('not_started', 'partial')]
+                    matches = eligible_tasks(entries, args, config)
                 elif len(matches) > 1:
                     raise ValueError('Several tasks need attention; specify a task number.')
             if role:
@@ -1106,7 +1149,10 @@ def interactive_console(args, config):
                 if selected:
                     run_args.resume_task = None
                     run_args.requested_role = None
-                    execute(run_args)
+                    if getattr(run_args, 'max_tasks', None) is not None:
+                        run_args.max_tasks -= 1
+                    if getattr(run_args, 'max_tasks', None) is None or run_args.max_tasks > 0:
+                        execute(run_args)
             except PauseRequested:
                 pass
             except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:

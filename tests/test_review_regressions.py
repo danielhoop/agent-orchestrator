@@ -1,0 +1,147 @@
+"""Regression checks for task selection, recovery and completion."""
+import io
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import agent_orchestrator as runner
+from internal.orchestrator_tools import handle
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    def test_queue_selection_honors_partial_and_dependencies(self):
+        entries = [
+            {'id': '1', 'status': 'partial'},
+            {'id': '2', 'status': 'not_started', 'depends': ['1']},
+            {'id': '3', 'status': 'not_started'},
+        ]
+        args = SimpleNamespace(skip_partial=True, allow_partial_dependencies=False)
+        self.assertEqual([e['id'] for e in runner.eligible_tasks(entries, args, {'schedule': 'dependencies'})], ['3'])
+        args.allow_partial_dependencies = True
+        self.assertEqual([e['id'] for e in runner.eligible_tasks(entries, args, {'schedule': 'dependencies'})], ['2', '3'])
+
+    def test_insert_feedback_title_and_recover_prepared_insertion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            (tasks / '001-existing.md').write_text('Task', encoding='utf-8')
+            config = {'task_dir': str(tasks), 'orch_history_dir': str(root / 'history'), 'task_group_sessions': [['001']]}
+            context = {'config': config, 'history': str(root)}
+            arguments = {'request_id': 'feedback', 'title': 'Feedback', 'instructions': 'Review', 'before_task': '001'}
+            result = handle(context, 'insert_task', arguments)
+            self.assertIn(result['task'], [entry['id'] for entry in runner.inventory(tasks, root / 'history')[1]])
+            journal = next((root / 'history' / runner.directory_hash(tasks) / 'insertions').glob('*.json'))
+            operation = json.loads(journal.read_text(encoding='utf-8'))
+            operation['status'] = 'prepared'
+            runner.save(journal, operation)
+            args = SimpleNamespace(resolved_config=config, max_tasks=None, status=True)
+            with patch('builtins.print'):
+                runner.execute(args)
+            self.assertEqual(json.loads(journal.read_text(encoding='utf-8'))['status'], 'completed')
+
+    def test_shared_completion_record_serializes_updates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folders = [root / str(i) for i in range(8)]
+            for folder in folders:
+                folder.mkdir()
+            record = root / 'completed.json'
+            threads = [threading.Thread(target=runner.record_completion, args=(record, folder, '001-task.md')) for folder in folders]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(len(runner.completion_data(record)['task_directories']), len(folders))
+
+    def test_interrupted_delivery_requires_matching_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = Path(directory)
+            runner.save(history / '0001-attempt.json', {'phase': 'implement', 'role': 'worker', 'status': 'started'})
+            with self.assertRaisesRegex(RuntimeError, 'matching saved session'):
+                runner.recover_attempt(history, 0, 'implement', 'worker', {'roles': {}})
+
+    def test_switch_clears_the_source_role(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            for number in ('001', '002'):
+                (tasks / f'{number}-work.md').write_text('Task', encoding='utf-8')
+            config = {'task_dir': str(tasks), 'orch_history_dir': str(root / 'history')}
+            args = SimpleNamespace(resolved_config=config, resume_task='001', requested_role='coordinator', max_tasks=1, status=False)
+            roles = []
+            def execute_task(args, config, task, history):
+                roles.append((task.name, args.requested_role))
+                state = history / runner.directory_hash(task.parent) / task.stem / 'state.json'
+                if task.name.startswith('001'):
+                    runner.save(state, {'phase': 'stopped', 'requested_resume': '002'})
+                    raise runner.TaskSwitch('002')
+                runner.save(state, {'phase': 'done'})
+            with patch.object(runner, 'execute_task', side_effect=execute_task), patch('builtins.print'):
+                runner.execute(args)
+            self.assertEqual(roles, [('001-work.md', 'coordinator'), ('002-work.md', None)])
+
+    def test_new_stop_clears_old_switch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '001-work.md'
+            task.write_text('Task', encoding='utf-8')
+            config = {'auto_commit': False, 'tasks_per_session': 5, 'initial_rework_by': 'worker',
+                      'max_worker_loops': 1, 'max_reviewer_loops': 1, 'roles': {role: {} for role in (*runner.ROLES, 'coordinator')}}
+            state = root / 'history' / runner.directory_hash(tasks) / task.stem / 'state.json'
+            runner.save(state, {'phase': 'stopped', 'stopped_phase': 'coordinator', 'requested_resume': '002',
+                                'feedback': '', 'worker_loops': 0, 'reviewer_loops': 0, 'config': config})
+            args = SimpleNamespace(codex='codex', resume_task='001')
+            with patch.object(runner, 'executable_command', return_value=[]), patch.object(runner, 'invoke', return_value=('STOP', 'stop')), patch('builtins.print'):
+                with self.assertRaisesRegex(RuntimeError, 'Workflow stopped'):
+                    runner.execute_task(args, config, task, root / 'history')
+            self.assertNotIn('requested_resume', json.loads(state.read_text(encoding='utf-8')))
+
+    def test_console_task_limit_includes_selected_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            (tasks / '001-work.md').write_text('Task', encoding='utf-8')
+            config = {'task_dir': str(tasks), 'orch_history_dir': str(root / 'history')}
+            args = SimpleNamespace(max_tasks=1)
+            calls = []
+            with patch.object(runner.sys, 'stdin', io.StringIO('/start worker 001\n')), patch.object(runner, 'execute', side_effect=lambda a: calls.append(a.resume_task)), patch('builtins.print'):
+                runner.interactive_console(args, config)
+            self.assertEqual(calls, ['001'])
+
+    def test_error_during_completion_releases_console_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '001-work.md'
+            task.write_text('Task', encoding='utf-8')
+            config = {'auto_commit': False, 'tasks_per_session': 5, 'initial_rework_by': 'worker',
+                      'max_worker_loops': 1, 'max_reviewer_loops': 1, 'roles': {role: {} for role in (*runner.ROLES, 'coordinator')}}
+            control = runner.ConsoleControl(root / 'console.json')
+            args = SimpleNamespace(codex='codex', resume_task=None, _console_control=control)
+            with patch.object(runner, 'executable_command', return_value=[]), patch.object(runner, 'invoke', return_value=('PASS', 'ok')), patch.object(runner, 'record_completion', side_effect=OSError('disk full')), patch('builtins.print'):
+                with self.assertRaises(OSError):
+                    runner.execute_task(args, config, task, root / 'history')
+            acquired = []
+            def check():
+                result = control.lock.acquire(timeout=1)
+                acquired.append(result)
+                if result:
+                    control.lock.release()
+            thread = threading.Thread(target=check)
+            thread.start()
+            thread.join()
+            self.assertEqual(acquired, [True])
+
+
+if __name__ == '__main__':
+    unittest.main()
