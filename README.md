@@ -71,6 +71,8 @@ Use the supplied `agent_orchestrator_config.json` as a starting point. Its field
 | Field | Purpose |
 | --- | --- |
 | `project_dir`, `task_dir`, `orch_history_dir`, `completed_file` | Working directory, task files, saved history, and completion record. |
+| `tool_commands` | Optional mapping from tool names to executable and fixed arguments. Every agent role receives these commands. Use paths relative to `project_dir`, absolute paths, or executable names on `PATH`. Changes apply when you resume a task. |
+| `review_python` | Compatibility setting for reviewer Python when `tool_commands.python` is absent. |
 | `schedule` | `fixed` (default) follows saved queue order. `dependencies` selects tasks whose direct prerequisites are finished. |
 | `roles` | Model and `reasoning_effort` for `worker`, `working_reviewer`, `independent_reviewer`, and `coordinator`. |
 | `initial_rework_by` | `worker` or `working_reviewer`: who addresses the working reviewer's initial findings. |
@@ -89,6 +91,19 @@ The runner selects an unfinished task using the `sort_key` saved in `tasks.json`
 When an agent needs a decision or a review limit is reached, the coordinator examines the findings. It can direct the worker or reviewer, stop, resume another existing task, or insert a new task before an existing one. A switched-away task remains stopped for review after the selected task finishes. Nested switches stop for inspection.
 
 Requests, responses, decisions, sessions, and task states are saved under the history directory. This lets you review what happened and resume work. Before resuming an interrupted agent call, the runner checks whether its process may still be running. If it cannot identify the session, inspect the saved history before proceeding.
+
+For example, configure a Linux virtual environment and Java in the project's JSON config:
+
+```json
+{
+  "tool_commands": {
+    "python": ["./.venv-linux/bin/python", "-B"],
+    "java": ["/opt/jdk/bin/java"]
+  }
+}
+```
+
+Install the required dependencies into the configured environments before launching the agents. The agent uses the matching command prefix when it needs that tool.
 
 The completion record defaults to `task_dir/_completed.md`, containing one completed task filename per line. Set `completed_file` in the project config or pass `--completed-file PATH` to select another location; relative overrides resolve against `project_dir`. The resolved path is saved in the selected config and reused on later scans and resumes. After independent approval the runner records completion even when `auto_commit` is false. A configured `.json` path uses a structured JSON record instead; the task directory's `_completed.md` is also read for compatibility. Existing explicitly configured paths are preserved.
 
@@ -125,3 +140,31 @@ When `auto_commit` is enabled, avoid concurrent edits. The runner uses a task ma
 ### Verification
 
 Run `python tests/verify_orchestrator_tools.py` for isolated coordinator insertion and decision checks. Add `--live` to exercise the tools through an actual Codex session using temporary tasks.
+
+### Interactive console
+
+When running in a terminal, enter commands while an agent is working. Redirected or noninteractive stdin is never read. Agent calls cannot receive new stdin after they start: guidance is saved and delivered in a follow-up call in the same role session before the workflow advances. Guidance for another role waits until that role runs.
+
+- `/message text` sends guidance to the active role. `/message @reviewer text` and `/message@reviewer text` target a role explicitly. Recipients are `@worker`, `@reviewer` (or `@working_reviewer`), `@independent_reviewer`, and `@coordinator`.
+- `/messages` or `/messagequeue` lists IDs, recipients, text, and delivery status. `/edit ID replacement text` and `/delete ID` work only while a message is queued.
+- `/help` lists the available commands. `/status` shows the current task and role. `/pause` (alias `/stop`) lets the current call and its queued guidance finish, saves the handoff, and stops before the next phase. Resume with `resume TASK_NUMBER`.
+
+Messages, edits, deletions, and delivery records are kept in the history directory's `console.json`. An interrupted delivery is recovered on resume; inspect the task history if the runner reports that a session cannot be recovered. Coordinator follow-ups must record a fresh MCP decision, which Python applies.
+
+
+### Console mode
+
+Run `python agent_orchestrator.py console` (with the usual configuration options) to open the orchestrator without starting a task. The console stays open after work pauses or finishes. For example:
+
+```text
+/message reviewer Clean up task 026 and hand it to the independent reviewer.
+/start reviewer 026
+```
+
+`/message reviewer text` also accepts the `@reviewer` and `/message@reviewer` forms. `/start ROLE [TASK]` and `/resume ROLE [TASK]` both start the selected role, resuming its saved Codex session when available. If TASK is omitted, the console selects the single running or stopped task, or the first queued task. Specify the task number if several tasks need attention. A role selection can move an idle task to that workflow phase; it is recorded in the task history. An interrupted call must be recovered in its existing role before switching roles.
+
+The console prefers the ID from the task filename. If there is no exact match and only one task has that number, the console can add or remove a letter prefix. If several tasks share the number, enter the desired ID explicitly.
+
+While the console is idle, `/message text` queues guidance for the next agent. `/resume` and `/resume next` resume the saved workflow or start the next eligible queued task if there is nothing to recover. Stopped work still needs to pass review before the queue advances.
+
+Guidance queued before a role starts is included in its first call. After the selected task completes, the runner continues with the normal task queue. Use `/pause` to finish the current call and return to the console; `/resume ROLE [TASK]` continues from there. `/quit` exits when idle. If a task stops at a review cycle limit, use `/resetlimit` for the only stopped task or `/resetlimit TASK` to select one, then resume it. This restores the task's review and coordinator retry budgets and preserves its saved phase and findings. The coordinator continues to apply its recorded tool decisions, and ordinary noninteractive execution is unchanged.

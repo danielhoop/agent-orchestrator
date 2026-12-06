@@ -10,10 +10,125 @@ import re
 import subprocess
 import sys
 import shutil
+import threading
+import uuid
+from copy import copy
 from contextlib import contextmanager
 from graphlib import CycleError, TopologicalSorter
 
 ROOT = Path(__file__).resolve().parent
+
+
+class ConsoleControl:
+    """Serialize console commands and workflow transitions around a durable queue."""
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.RLock()
+        self.data = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'messages': [], 'audit': [], 'pause': False}
+        self.task = None
+        self.role = None
+        self.launch = None
+        self.reset_limits = None
+        self.running = None
+
+    def persist(self):
+        save(self.path, self.data)
+
+    def command(self, line):
+        with self.lock:
+            parts = line.strip().split(maxsplit=2)
+            if not parts:
+                return
+            command = parts[0].lower()
+            if command == '/help':
+                print('\n'.join([
+                    '------------',
+                    '/message [@role|role] text: Queue guidance for the active, specified, or next role',
+                    '/message@role text: Queue guidance for a specified role',
+                    '  Roles: worker, reviewer, working_reviewer, independent_reviewer, coordinator',
+                    '/messages or /messagequeue: List messages and delivery status',
+                    '/edit ID text: Replace the text of a queued message',
+                    '/delete ID: Delete a queued message',
+                    '/status: Show the current task and role',
+                    '/pause or /stop: Finish the current call and pause before the next phase',
+                    '/resetlimit [TASK]: Reset review limits for a stopped task before resuming',
+                    '/resume or /resume next: Recover unfinished work or continue the queue',
+                    '/start ROLE [TASK] or /resume ROLE [TASK]: Start or resume work in console mode',
+                    '/quit: Leave console mode when idle',
+                    '/help: Show these commands',
+                    'In console mode use /resume ROLE [TASK] after pausing; otherwise restart with resume TASK_NUMBER.',
+                    '------------',
+                ]), flush=True)
+            elif command.startswith('/message@') or command == '/message':
+                rest = line.strip()[len(parts[0]):].strip()
+                target = command[len('/message@'):] if command.startswith('/message@') else None
+                aliases = {'reviewer': 'working_reviewer', **{r: r for r in (*ROLES, 'coordinator')}}
+                first, separator, remaining = rest.partition(' ')
+                if not target and (first.startswith('@') or (separator and first.lower() in aliases)):
+                    target = first.lstrip('@')
+                    rest = remaining.strip()
+                role = aliases.get(target.lower()) if target else self.role
+                if not rest or (not role and (target or not self.launch)):
+                    print('Usage: /message [@role] text', flush=True)
+                    return
+                message = {'id': uuid.uuid4().hex[:8], 'role': role, 'text': rest, 'status': 'queued'}
+                self.data['messages'].append(message)
+                self.persist()
+                print(f"Queued {message['id']} for {role or 'the next agent'}", flush=True)
+            elif command in ('/messages', '/messagequeue'):
+                for message in self.data['messages']:
+                    recipient = '@' + message['role'] if message['role'] else '(next agent)'
+                    print(f"{message['id']} {recipient} [{message['status']}] {message['text']}", flush=True)
+            elif command in ('/edit', '/delete'):
+                item = next ( (m for m in self.data['messages'] if len(parts) > 1 and m['id'] == parts[1]), None)
+                if not item or item['status'] != 'queued' or (command == '/edit' and (len(parts) < 3 or not parts[2].strip())):
+                    print('Message not found, no longer queued, or replacement text missing', flush=True)
+                    return
+                self.data['audit'].append({'action': command[1:], 'message': dict(item)})
+                if command == '/edit':
+                    item['text'] = parts[2]
+                else:
+                    item['status'] = 'deleted'
+                self.persist()
+                print(f"{command[1:].title()}d {item['id']}", flush=True)
+            elif command in ('/start', '/resume'):
+                if not self.launch:
+                    print('Start and resume are available in console mode.', flush=True)
+                elif command == '/resume' and (len(parts) == 1 or (len(parts) == 2 and parts[1].lower() == 'next')):
+                    self.launch(None, None)
+                elif len(parts) < 2:
+                    print('Usage: /start ROLE [TASK] or /resume ROLE [TASK]', flush=True)
+                else:
+                    self.launch(parts[1], parts[2] if len(parts) > 2 else None)
+            elif command == '/resetlimit':
+                if not self.reset_limits or len(parts) > 2:
+                    print('Usage in console mode: /resetlimit [TASK]', flush=True)
+                else:
+                    self.reset_limits(parts[1] if len(parts) == 2 else None)
+            elif command == '/status':
+                print(f'Task: {self.task or "(none)"}; role: {self.role or "(none)"}', flush=True)
+            elif command in ('/pause', '/stop'):
+                self.data['pause'] = True
+                self.persist()
+                print('Pause requested; the current call will finish.', flush=True)
+            else:
+                print('Unknown console command', flush=True)
+
+    def read_console(self):
+        for line in sys.stdin:
+            if line.strip().lower() in ('/quit', '/exit') and self.launch:
+                with self.lock:
+                    if self.running and self.running.is_alive():
+                        print('Work is active; use /pause and wait before quitting.', flush=True)
+                        continue
+                break
+            self.command(line)
+        if self.launch and self.running:
+            self.running.join()
+
+
+class PauseRequested(Exception):
+    pass
 
 
 def executable_command(executable):
@@ -164,9 +279,17 @@ def configuration(path):
         raise ValueError('schedule must be fixed or dependencies')
     if type(data.get('auto_commit', False)) is not bool:
         raise ValueError('auto_commit must be true or false')
-    for key in ('project_dir', 'task_dir', 'orch_history_dir', 'completed_file'):
+    for key in ('project_dir', 'task_dir', 'orch_history_dir', 'completed_file', 'review_python'):
         if key in data and (not isinstance(data[key], str) or not data[key].strip()):
             raise ValueError(f'{key} must be a nonempty path')
+    commands = data.get('tool_commands', {})
+    if not isinstance(commands, dict):
+        raise ValueError('tool_commands must map tool names to command argument lists')
+    for name, argv in commands.items():
+        if (not name.strip() or not isinstance(argv, list) or not argv
+                or any(not isinstance(arg, str) or '\x00' in arg for arg in argv)
+                or not argv[0].strip()):
+            raise ValueError(f'Invalid tool_commands entry for {name!r}')
     for role in (*ROLES, 'coordinator'):
         entry = data.get('roles', {}).get(role, {})
         for key in ('model', 'reasoning_effort'):
@@ -235,6 +358,12 @@ def parse_response(message, statuses=STATUSES):
 
 
 def call(command, role, prompt, settings, registry, registry_path, history, phase, kind='work'):
+    tool_commands = settings.get('tool_commands', {})
+    if tool_commands:
+        prompt += ('\nUse these configured commands when invoking the named tools. Each JSON array is a '
+                   'command prefix: the first element is the executable and the remaining elements are '
+                   'fixed arguments. Append task-specific arguments and run from the project directory.\n'
+                   + json.dumps(tool_commands, ensure_ascii=False, indent=2))
     history.mkdir(parents=True, exist_ok=True)
     sequence = 1 + max((int(p.name[:4]) for p in history.glob('[0-9][0-9][0-9][0-9]-request.md')), default=0)
     prefix = f'{sequence:04d}'
@@ -259,7 +388,7 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
                       '-c', 'mcp_servers.task_orchestrator.args=' + json.dumps([(ROOT / 'internal/orchestrator_tools.py').as_posix(), settings['tool_context']])]
     error_log = errors.open('w', encoding='utf-8')
     try:
-        print(f'\n[{role.replace("_", " ").title()}] Starting agent call', flush=True)
+        print(f'\n[{role.replace("_", " ").title()}] Starting agent call\n--------------------------------------', flush=True)
         process = subprocess.Popen(args, cwd=settings.get('project_dir', ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log,
                                    text=True, encoding='utf-8', errors='replace', bufsize=1)
         attempt['pid'] = process.pid
@@ -307,24 +436,36 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
         error_log.close()
 
 
-def invoke(command, role, prompt, config, registry, registry_path, history, phase, previous=None, retry_used=False):
+def invoke(command, role, prompt, config, registry, registry_path, history, phase, previous=None, retry_used=False, decision_suffix=''):
     settings = dict(config['roles'][role])
     settings['project_dir'] = config.get('project_dir', str(ROOT))
+    settings['tool_commands'] = config.get('tool_commands', {})
+    review_python = config.get('review_python')
+    if review_python and 'python' not in settings['tool_commands'] and role in ('working_reviewer', 'independent_reviewer'):
+        # Preserve the virtualenv launcher path even when it is a symlink.
+        interpreter = (Path(settings['project_dir']) / Path(review_python).expanduser()).absolute()
+        prompt += (f'\nUse the configured Python interpreter `{interpreter}` for Python verification. '
+                   'Its environment contains the project test dependencies.')
     decision_path = None
     if role == 'coordinator':
         state = json.loads((history / 'state.json').read_text(encoding='utf-8'))
-        decision_path = history / f"decision-{state.get('attempt_after', 0)}.json"
+        decision_path = history / f"decision-{state.get('attempt_after', 0)}{decision_suffix}.json"
         if decision_path.exists():
             decision = json.loads(decision_path.read_text(encoding='utf-8'))
             return decision['action'], decision['reason']
         context_path = history / 'tool-context.json'
         save(context_path, {'config': config, 'history': str(history), 'decision_path': str(decision_path)})
         settings['tool_context'] = context_path.as_posix()
-        prompt += ('\nUse task_orchestrator tools to insert or reorder queued tasks or set their direct prerequisites if needed, then call decide exactly once. '
+        prompt += ('\nUse task_orchestrator tools to insert or reorder queued tasks or set their direct prerequisites if needed, then record one successful decide call. '
+                   'Include the task argument only for RESUME. If a tool call is rejected, correct it and retry. '
                    'Your final prose is for humans only; Python will not parse it.')
     try:
         result = previous if previous is not None else call(command, role, prompt, settings, registry, registry_path, history, phase)
     except CallFailed as exc:
+        # A failed follow-up may already have written a decision. Do not apply it
+        # as a successful delivery; recovery will request a fresh decision.
+        if decision_suffix and decision_path and decision_path.exists():
+            raise
         if role != 'coordinator' or not registry['roles'].get(role):
             raise
         old = registry['roles'].pop(role)
@@ -334,7 +475,12 @@ def invoke(command, role, prompt, config, registry, registry_path, history, phas
         result = call(command, role, prompt, settings, registry, registry_path, history, phase, 'session_replacement')
     if role == 'coordinator':
         if not decision_path.exists():
-            raise RuntimeError('Coordinator finished without calling the decide tool; resume to retry.')
+            retry_prompt = (prompt + '\nYour previous response recorded no decision. '
+                            'Call decide again and correct any rejected arguments. '
+                            'Only RESUME accepts the task argument. Record one successful decision.')
+            call(command, role, retry_prompt, settings, registry, registry_path, history, phase, 'decision_retry')
+        if not decision_path.exists():
+            raise RuntimeError('Coordinator did not record a decision after a retry; inspect its history and resume.')
         decision = json.loads(decision_path.read_text(encoding='utf-8'))
         return decision['action'], decision['reason']
     statuses = STATUSES
@@ -380,9 +526,11 @@ def execute_task(args, config, task, history_root):
         saved_config['roles'].setdefault('coordinator', config['roles']['coordinator'])
         if 'completed_file' not in saved_config and 'completed_file' in config:
             saved_config['completed_file'] = config['completed_file']
-        # Scheduling controls which tasks can start, independently of saved role sessions.
-        saved_config.pop('schedule', None)
-        if saved_config != {key: value for key, value in config.items() if key != 'schedule'}:
+        # Scheduling and the review test environment can change on resume.
+        runtime_settings = {'schedule', 'review_python', 'tool_commands'}
+        for key in runtime_settings:
+            saved_config.pop(key, None)
+        if saved_config != {key: value for key, value in config.items() if key not in runtime_settings}:
             raise RuntimeError('Configuration changed during this task; restore it before resuming')
     else:
         if config.get('auto_commit') and git_output('status', '--porcelain', '--untracked-files=all', project_dir=project):
@@ -400,7 +548,31 @@ def execute_task(args, config, task, history_root):
                     del registry['roles'][role]
         save(registry_path, registry)
         save(state_path, state)
+    requested_role = getattr(args, 'requested_role', None)
+    if requested_role:
+        phase_roles = {'implement': 'worker', 'worker_fix': 'worker', 'working_review': 'working_reviewer',
+                       'reviewer_fix': 'working_reviewer', 'independent_review': 'independent_reviewer', 'coordinator': 'coordinator'}
+        if state.get('in_progress') and phase_roles.get(state['phase']) != requested_role:
+            raise RuntimeError(f"Interrupted {phase_roles.get(state['phase'])} call must be recovered before switching roles")
+        if not state.get('in_progress') and phase_roles.get(state['phase']) != requested_role:
+            old_phase = state['phase']
+            state['phase'] = {'worker': 'worker_fix' if state.get('feedback') else 'implement',
+                              'working_reviewer': 'working_review', 'independent_reviewer': 'independent_review',
+                              'coordinator': 'coordinator'}[requested_role]
+            state.setdefault('role_selections', []).append({'from_phase': old_phase, 'phase': state['phase'], 'role': requested_role})
+            save(state_path, state)
     command = executable_command(args.codex)
+    control = getattr(args, '_console_control', None)
+    if control is None:
+        control = ConsoleControl(base / 'console.json')
+        args._console_control = control
+        if sys.stdin.isatty():
+            threading.Thread(target=control.read_console, daemon=True).start()
+    with control.lock:
+        control.task = task.name
+        if args.resume_task and not control.launch and control.data.get('pause'):
+            control.data['pause'] = False
+            control.persist()
     common = (f'Task file: {task}\nRead the task and relevant referenced material. Inspect the current working tree. '
               'Preserve unrelated changes. Do not commit, stage changes, or edit the completion record. '
               'If blocked by permissions or required verification, report BLOCKED. '
@@ -418,6 +590,8 @@ def execute_task(args, config, task, history_root):
     while state['phase'] not in ('done', 'stopped'):
         phase = state['phase']
         role, instruction = actions[phase]
+        with control.lock:
+            control.role = role
         active_registry = coordinator_registry if role == 'coordinator' else registry
         active_registry_path = coordinator_path if role == 'coordinator' else registry_path
         if phase == 'working_review' and config['initial_rework_by'] == 'working_reviewer':
@@ -431,7 +605,7 @@ def execute_task(args, config, task, history_root):
         prompt += '\nPrevious findings:\n' + (state['feedback'] or '(none)')
         previous = None
         retry_used = False
-        if state.get('in_progress'):
+        if state.get('in_progress') and 'agent_result' not in state:
             attempts = sorted(history.glob('[0-9][0-9][0-9][0-9]-attempt.json'))
             attempts = [p for p in attempts if int(p.name[:4]) > state.get('attempt_after', 0)]
             if not attempts:
@@ -456,12 +630,85 @@ def execute_task(args, config, task, history_root):
                 if not attempt.get('session_id') or not session or session['id'] != attempt['session_id']:
                     raise RuntimeError('Interrupted invocation has no matching saved session; inspect history manually.')
                 prompt += '\nThe previous invocation was interrupted. Inspect the current working tree and prior work before continuing; do not repeat completed work.'
-        else:
+        elif not state.get('in_progress'):
             existing_attempts = list(history.glob('[0-9][0-9][0-9][0-9]-attempt.json'))
             state['attempt_after'] = max((int(p.name[:4]) for p in existing_attempts), default=0)
+        fresh_phase = not state.get('in_progress')
         state['in_progress'] = True
+        if fresh_phase:
+            # Reserve guidance before the first call, so it shapes the work itself.
+            with control.lock:
+                pending = [m for m in control.data['messages'] if m['role'] in (None, role) and m['status'] == 'queued']
+                if pending:
+                    state['delivery'] = {'ids': [m['id'] for m in pending], 'messages': [dict(m) for m in pending],
+                                         'attempt_after': state['attempt_after']}
+                    save(state_path, state)
+                    for m in pending:
+                        m['role'] = role
+                        m['status'] = 'delivering'
+                    control.persist()
         save(state_path, state)
-        status, detail = invoke(command, role, prompt, config, active_registry, active_registry_path, history, phase, previous, retry_used)
+        if 'agent_result' not in state and not state.get('delivery'):
+            status, detail = invoke(command, role, prompt, config, active_registry, active_registry_path, history, phase, previous, retry_used)
+            state['agent_result'] = [status, detail]
+            save(state_path, state)
+        while True:
+            with control.lock:
+                delivery = state.get('delivery')
+                if not delivery:
+                    pending = [m for m in control.data['messages'] if m['role'] in (None, role) and m['status'] == 'queued']
+                    if not pending:
+                        # This lock is also held by command parsing: no accepted message can
+                        # slip between the final queue check and closing this role.
+                        control.lock.acquire()  # Hold through the phase transition.
+                        break
+                    delivery = {'ids': [m['id'] for m in pending], 'messages': [dict(m) for m in pending],
+                                'attempt_after': max((int(p.name[:4]) for p in history.glob('[0-9][0-9][0-9][0-9]-attempt.json')), default=0)}
+                    state['delivery'] = delivery
+                    save(state_path, state)
+                for m in control.data['messages']:
+                    if m['id'] in delivery['ids'] and m['status'] == 'queued':
+                        m['role'] = role
+                        m['status'] = 'delivering'
+                control.persist()
+            follow_prompt = (prompt + '\nUser guidance for this role follows. Incorporate it into your work and report the complete current outcome.\n' +
+                             '\n'.join(f"[{m['id']}] {m['text']}" for m in delivery['messages']))
+            follow_previous = None
+            attempts = sorted(p for p in history.glob('[0-9][0-9][0-9][0-9]-attempt.json') if int(p.name[:4]) > delivery['attempt_after'])
+            if attempts:
+                attempt = json.loads(attempts[-1].read_text(encoding='utf-8-sig'))
+                if attempt['status'] == 'completed':
+                    follow_previous = attempt['response']
+                else:
+                    if attempt.get('pid') and process_alive(attempt['pid']):
+                        raise RuntimeError('Previous delivery process may still be running; wait before resuming')
+                    follow_prompt += '\nThe previous delivery was interrupted. Inspect prior work and apply the guidance; do not repeat completed work.'
+                    if role == 'coordinator':
+                        delivery['decision_retry'] = int(attempts[-1].name[:4])
+                        save(state_path, state)
+            status, detail = invoke(command, role, follow_prompt, config, active_registry, active_registry_path, history, phase,
+                                    follow_previous, decision_suffix='-message-' + delivery['ids'][0] + (('-retry-' + str(delivery['decision_retry'])) if delivery.get('decision_retry') else ''))
+            state['agent_result'] = [status, detail]
+            # Persist result before marking delivery complete, so recovery never loses it.
+            delivery['result'] = [status, detail]
+            save(state_path, state)
+            with control.lock:
+                for m in control.data['messages']:
+                    if m['id'] in delivery['ids'] and m['status'] != 'delivered':
+                        m['status'] = 'delivered'
+                        control.data['audit'].append({'action': 'delivered', 'message': dict(m)})
+                control.persist()
+            del state['delivery']
+            save(state_path, state)
+        status, detail = state['agent_result']
+        with control.lock:
+            if control.data.get('pause'):
+                save(state_path, state)
+                print(f'Paused after {role}; resume task {task.name}. History: {history}', flush=True)
+                control.role = None
+                control.lock.release()
+                raise PauseRequested()
+        state.pop('agent_result', None)
         state['in_progress'] = False
         state['feedback'] = detail
         if phase == 'coordinator':
@@ -528,6 +775,8 @@ def execute_task(args, config, task, history_root):
         if state['phase'] == 'stopped':
             state['stopped_phase'] = phase
         save(state_path, state)
+        control.role = None
+        control.lock.release()
         print(f"Phase {phase}: {status}; next: {state['phase']}", flush=True)
     if state['phase'] == 'stopped':
         if state.get('requested_resume'):
@@ -760,9 +1009,133 @@ def execute(args):
     print(f'Finished {count} task(s).')
 
 
+
+def interactive_console(args, config):
+    """Keep a command prompt open while the normal runner works in a thread."""
+    folder = Path(config['task_dir']).expanduser().resolve()
+    history_root = Path(config['orch_history_dir']).expanduser().resolve()
+    control = ConsoleControl(history_root / directory_hash(folder) / 'console.json')
+    aliases = {'reviewer': 'working_reviewer', **{r: r for r in (*ROLES, 'coordinator')}}
+
+    def reset_limits(identifier):
+        if control.running and control.running.is_alive():
+            print('Work is active; use /pause and wait before resetting limits.', flush=True)
+            return
+        try:
+            base, entries = inventory(folder, history_root, config.get('completed_file'))
+            stopped = [entry for entry in entries if entry['status'] == 'stopped'
+                       and (identifier is None or task_id(entry['id']) == task_id(identifier))]
+            if len(stopped) > 1:
+                raise ValueError('Several tasks are stopped. Use /resetlimit TASK to choose one.')
+            if not stopped:
+                raise ValueError('No matching stopped task.')
+            selected = stopped[0]
+            state_path = base / Path(selected['file']).stem / 'state.json'
+            state = json.loads(state_path.read_text(encoding='utf-8'))
+            if state['phase'] != 'stopped' or state.get('in_progress'):
+                raise ValueError('The task must be stopped with no call in progress.')
+            state.update(worker_loops=0, reviewer_loops=0, coordinator_interventions=0)
+            save(state_path, state)
+        except (OSError, ValueError) as exc:
+            print(f'Cannot reset limits: {exc}', flush=True)
+            return
+        print(f"Review limits reset for task {selected['id']}. Resume the task when ready.", flush=True)
+
+    def launch(role_name, identifier):
+        if control.running and control.running.is_alive():
+            print('Work is already active; use /pause and wait before starting another role.', flush=True)
+            return
+        role = aliases.get(role_name.lstrip('@').lower()) if role_name else None
+        if role_name and not role:
+            print('Unknown role. Use /help for available roles.', flush=True)
+            return
+        try:
+            base, entries = inventory(folder, history_root, config.get('completed_file'))
+            selected = None
+            if not role:
+                running = [entry for entry in entries if entry['status'] == 'running']
+                stopped = [entry for entry in entries if entry['status'] == 'stopped']
+                # Let the main runner apply pending coordinator switches.
+                pending_switch = any(
+                    json.loads((base / Path(entry['file']).stem / 'state.json').read_text(encoding='utf-8')).get('requested_resume')
+                    for entry in stopped if (base / Path(entry['file']).stem / 'state.json').exists()
+                )
+                unfinished = [] if pending_switch else running or stopped
+                if len(unfinished) > 1:
+                    raise ValueError('Several tasks need attention. Use /resume ROLE TASK to choose one.')
+                if unfinished:
+                    selected = unfinished[0]
+            elif identifier:
+                normalized = task_id(identifier)
+                by_id = {task_id(entry['id']): entry for entry in entries}
+                matches = [by_id[normalized]] if normalized in by_id else []
+                if not matches:
+                    number = re.sub(r'^[a-z]+', '', normalized)
+                    same_number = {key: entry for key, entry in by_id.items()
+                                   if re.sub(r'^[a-z]+', '', key) == number}
+                    if len(same_number) == 1 and (normalized == number or number in same_number):
+                        matches = list(same_number.values())
+                    else:
+                        message = f'No task {identifier} found.'
+                        if len(same_number) > 1:
+                            candidates = ', '.join(entry['id'] for entry in same_number.values())
+                            message += f' Use an exact ID from these matches: {candidates}.'
+                        raise ValueError(message)
+            else:
+                matches = [entry for entry in entries if entry['status'] in ('running', 'stopped')]
+                if not matches:
+                    matches = [entry for entry in entries if entry['status'] in ('not_started', 'partial')]
+                elif len(matches) > 1:
+                    raise ValueError('Several tasks need attention; specify a task number.')
+            if role:
+                if not matches or matches[0]['status'] == 'finished':
+                    raise ValueError('No matching unfinished task; specify an unfinished task number.')
+                selected = matches[0]
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f'Cannot start: {exc}', flush=True)
+            return
+        run_args = copy(args)
+        run_args._console_control = control
+        run_args.resume_task = selected['id'] if selected else None
+        run_args.requested_role = role
+        run_args.status = False
+        def work():
+            try:
+                execute(run_args)
+                # Continue the ordinary queue after the selected task completes.
+                if selected:
+                    run_args.resume_task = None
+                    run_args.requested_role = None
+                    execute(run_args)
+            except PauseRequested:
+                pass
+            except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+                print(f'Orchestrator stopped: {exc}', flush=True)
+            finally:
+                with control.lock:
+                    control.role = None
+                    control.task = None
+                print('Console ready. Use /help for commands.', flush=True)
+        control.running = threading.Thread(target=work, daemon=False)
+        if control.data.get('pause'):
+            control.data['pause'] = False
+            control.persist()
+        if role:
+            print(f"Starting {role} for task {selected['id']}", flush=True)
+        elif selected:
+            print(f"Resuming task {selected['id']} at its saved phase.", flush=True)
+        else:
+            print('Continuing the task queue.', flush=True)
+        control.running.start()
+
+    control.launch = launch
+    control.reset_limits = reset_limits
+    print('Orchestrator console ready. Use /help for commands.', flush=True)
+    control.read_console()
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', nargs='?', choices=['resume'], help='Resume an interrupted or stopped task')
+    parser.add_argument('action', nargs='?', choices=['resume', 'console'], help='Resume a task or open the interactive console')
     parser.add_argument('resume_task', nargs='?', help='Task number to resume')
     parser.add_argument('--config', help='Configuration file (default: project_dir/agent_orchestrator_config.json)')
     parser.add_argument('--codex', default='codex')
@@ -778,14 +1151,19 @@ def main():
                         help='Override the config scheduling mode for this invocation')
     parser.add_argument('--status', action='store_true', help='Show the task inventory without running agents')
     args = parser.parse_args()
-    if bool(args.action) != bool(args.resume_task):
+    if (args.action == 'resume') != bool(args.resume_task):
         parser.error('Use resume TASK_NUMBER together')
     if args.resume_task and args.skip_partial:
         parser.error('--skip-partial continues the queue and cannot be used with resume TASK_NUMBER')
     try:
         args.resolved_config = resolve_config(args)
         with runner_lock(args.resolved_config):
-            execute(args)
+            if args.action == 'console':
+                interactive_console(args, args.resolved_config)
+            else:
+                execute(args)
+    except PauseRequested:
+        return 0
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f'Orchestrator stopped: {exc}', file=sys.stderr)
         return 1

@@ -77,6 +77,39 @@ class WorkflowTests(unittest.TestCase):
                 runner.call(['codex'], 'worker', 'prompt', settings, {'roles': {'worker': {'id': 'session'}}}, project / 'sessions.json', project / 'history', 'implement')
             self.assertEqual(launch.call_args.kwargs['cwd'], str(project))
 
+    def test_all_roles_receive_configured_tool_commands_on_agent_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            process = MagicMock()
+            process.stdout = iter([])
+            process.wait.return_value = process.poll.return_value = 0
+            process.pid = 123
+            commands = {'python': ['./.venv-linux/bin/python', '-B'], 'java': ['/opt/jdk/bin/java']}
+            settings = {'model': 'test', 'reasoning_effort': 'medium', 'project_dir': str(project),
+                        'tool_commands': commands}
+            for role in (*runner.ROLES, 'coordinator'):
+                with self.subTest(role=role), patch.object(runner.subprocess, 'Popen', return_value=process):
+                    history = project / role
+                    runner.call(['codex'], role, 'Run checks', settings, {'roles': {role: {'id': 'session'}}},
+                                project / 'sessions.json', history, 'phase', 'format_retry')
+                    prompt = (history / '0001-request.md').read_text(encoding='utf-8')
+                    self.assertIn(json.dumps(commands, indent=2), prompt)
+
+    def test_reviewers_receive_the_configured_virtualenv_interpreter(self):
+        project = Path.cwd()
+        interpreter = project / '.venv-linux' / 'bin' / 'python'
+        roles = ('worker', 'working_reviewer', 'independent_reviewer')
+        config = {'project_dir': str(project), 'review_python': '.venv-linux/bin/python',
+                  'roles': {role: {} for role in roles}}
+        for role in roles:
+            with self.subTest(role=role), patch.object(runner, 'call', return_value='PASS\nVerified') as call:
+                runner.invoke([], role, 'Review task', config, {}, None, project, 'phase')
+                prompt = call.call_args.args[2]
+                if role == 'worker':
+                    self.assertNotIn(str(interpreter), prompt)
+                else:
+                    self.assertIn(f'`{interpreter}`', prompt)
+
     def test_task_switch_runs_target_and_preserves_source(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
