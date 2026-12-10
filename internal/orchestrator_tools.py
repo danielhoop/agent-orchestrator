@@ -28,6 +28,17 @@ TOOLS = [
 ]
 
 
+def next_task_number(entries):
+    return max((int(re.search(r'\d+$', entry['id']).group()) for entry in entries), default=0) + 1
+
+
+def task_filename(identifier, title):
+    slug = re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:80].rstrip('-') or 'task'
+    if slug == 'feedback' or slug.endswith('-feedback'):
+        slug += '-task'
+    return identifier + '-' + slug + '.md'
+
+
 def reorder_task(base, folder, entries, arguments):
     key = hashlib.sha256(arguments['request_id'].encode()).hexdigest()
     journal = base / 'reorders' / (key + '.json')
@@ -119,19 +130,16 @@ def handle(context, name, arguments):
         target = next((entry for entry in entries if task_id(entry['id']) == task_id(arguments['before_task'])), None)
         if not target:
             raise ValueError('Unknown before_task')
-        number = max((int(re.search(r'\d+$', entry['id']).group()) for entry in entries), default=0) + 1
-        identifier = f'{number:03d}'
-        slug = re.sub(r'[^a-z0-9]+', '-', arguments['title'].lower()).strip('-')[:80] or 'task'
-        if slug == 'feedback' or slug.endswith('-feedback'):
-            slug += '-task'
-        filename = identifier + '-' + slug + '.md'
+        identifier = f'{next_task_number(entries):03d}'
+        filename = task_filename(identifier, arguments['title'])
         # Re-space the queue in the journal so publication can be replayed after interruption.
         index = entries.index(target)
         entries.insert(index, {'id': identifier, 'file': filename, 'status': 'not_started', 'phase': None})
         for index, entry in enumerate(entries, 1):
             entry['sort_key'] = index * 1000
         operation = {'arguments': arguments, 'file': filename, 'id': identifier, 'entries': entries,
-                     'content': '# ' + identifier + ' — ' + arguments['title'] + '\n\n' + arguments['instructions'] + '\n', 'status': 'prepared'}
+                     'content': ('# ' + identifier + ' — ' + arguments['title'] + '\n\n' + arguments['instructions']).rstrip() + '\n',
+                     'status': 'prepared'}
         save(journal, operation)
     if operation['status'] != 'completed':
         path = folder / operation['file']
@@ -147,8 +155,7 @@ def handle(context, name, arguments):
     return {'task': operation['id'], 'file': operation['file']}
 
 
-def main():
-    context = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+def serve(context, name, tools, handler):
     for line in sys.stdin:
         request = json.loads(line)
         if 'id' not in request:
@@ -156,12 +163,12 @@ def main():
         method = request.get('method')
         try:
             if method == 'initialize':
-                result = {'protocolVersion': request['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'task-orchestrator', 'version': '1.0'}}
+                result = {'protocolVersion': request['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': name, 'version': '1.0'}}
             elif method == 'tools/list':
-                result = {'tools': TOOLS}
+                result = {'tools': tools}
             elif method == 'tools/call':
                 params = request['params']
-                value = handle(context, params['name'], params.get('arguments', {}))
+                value = handler(context, params['name'], params.get('arguments', {}))
                 result = {'content': [{'type': 'text', 'text': json.dumps(value)}]}
             elif method == 'ping':
                 result = {}
@@ -170,6 +177,11 @@ def main():
         except (ValueError, OSError, KeyError) as exc:
             result = {'isError': True, 'content': [{'type': 'text', 'text': str(exc)}]}
         print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+
+
+def main():
+    context = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+    serve(context, 'task-orchestrator', TOOLS, handle)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,748 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orchestrator chat</title>
+<style>
+:root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; --bg: #f5f7fb; --surface: #fff; --text: #253047; --border: #e1e6ef; --muted: #69758a; --soft: #7a8597; --label: #66748b; --user: #e7edf8; --error: #a83132; --form-border: #cfd7e6; --button: #335acb; --button-text: #fff; --icon-hover: #edf1f8; --link: #2447a6; color: var(--text); background: var(--bg); }
+:root[data-theme="dark"] { color-scheme: dark; --bg: #141414; --surface: #1c1c1c; --text: #ededed; --border: #343434; --muted: #b4b4b4; --soft: #a3a3a3; --label: #bdbdbd; --user: #292929; --error: #ffa3a3; --form-border: #484848; --button: #e5e5e5; --button-text: #1a1a1a; --icon-hover: #333333; --link: #cfcfcf; }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column; }
+header { position: relative; background: var(--surface); border-bottom: 1px solid var(--border); padding: 16px max(24px, calc((100vw - 860px)/2)); padding-inline-end: max(50px, calc((100vw - 860px)/2)); display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+header h1 { font-size: 17px; margin: 0; font-weight: 700; }
+header p { color: var(--muted); font-size: 13px; margin: 4px 0 0; }
+main { flex: 1; overflow-y: auto; padding: 28px 24px; }
+#history { max-width: 812px; margin: auto; display: flex; flex-direction: column; gap: 24px; }
+.empty { margin: 12vh auto 0; text-align: center; color: var(--soft); line-height: 1.6; }
+.turn { max-width: 100%; }
+.turn-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 7px; }
+.copy-button { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 5px; color: var(--muted); background: transparent; border-radius: 6px; }
+.turn-heading > .copy-button { opacity: 0; pointer-events: none; }
+.turn:hover .turn-heading > .copy-button, .turn:focus-within .turn-heading > .copy-button { opacity: 1; pointer-events: auto; }
+@media (hover: none) { .turn-heading > .copy-button { opacity: 1; pointer-events: auto; } }
+.copy-button:hover { color: var(--text); background: var(--icon-hover); }
+.copy-button:focus-visible { outline: 2px solid var(--button); outline-offset: 2px; }
+.copy-button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.turn .text pre { position: relative; }
+.turn .text pre .copy-button { position: absolute; top: 6px; right: 6px; background: var(--surface); }
+.turn .label { color: var(--label); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.turn .text { overflow-wrap: anywhere; line-height: 1.6; }
+.turn .text-block + .text-block { margin-top: 1em; }
+.turn .text-block > :first-child { margin-top: 0; }
+.turn .text-block > :last-child { margin-bottom: 0; }
+.turn .text p, .turn .text ul, .turn .text ol { margin: .65em 0; }
+.turn .text pre { overflow-x: auto; white-space: pre; background: var(--user); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+.turn .text code { font-family: ui-monospace, Consolas, monospace; font-size: .9em; }
+.turn .text :not(pre) > code { background: var(--user); border-radius: 4px; padding: 2px 4px; }
+.turn .text a { color: var(--link); }
+.turn .text blockquote { margin-left: 0; padding-left: 14px; border-left: 3px solid var(--form-border); color: var(--muted); }
+.turn .text table { border-collapse: collapse; display: block; overflow-x: auto; }
+.turn .text th, .turn .text td { border: 1px solid var(--border); padding: 6px 10px; }
+.turn.user .text { background: var(--user); padding: 13px 16px; border-radius: 12px; }
+.turn.error .text { color: var(--error); }
+.activity { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; }
+.spinner { width: 15px; height: 15px; border: 2px solid var(--border); border-top-color: var(--button); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2s; } }
+footer { background: var(--surface); border-top: 1px solid var(--border); padding: 16px 24px 20px; }
+footer form { max-width: 812px; margin: auto; border: 1px solid var(--form-border); border-radius: 12px; padding: 12px; box-shadow: 0 3px 16px #273b5c0b; }
+textarea { display: block; width: 100%; min-height: 70px; max-height: 30vh; resize: vertical; border: 0; outline: 0; font: inherit; color: inherit; background: transparent; }
+textarea::placeholder { color: var(--soft); }
+.actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px; }
+#status { font-size: 12px; color: var(--muted); }
+button { border: 0; background: var(--button); color: var(--button-text); font: inherit; font-size: 14px; font-weight: 600; padding: 9px 18px; border-radius: 8px; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+#open-tasks { background: transparent; color: var(--text); border: 1px solid var(--border); }
+#open-tasks:hover { background: var(--icon-hover); }
+.header-actions { display: flex; align-items: center; gap: 10px; }
+.menu { position: relative; }
+.menu summary { cursor: pointer; list-style: none; border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; font-size: 13px; font-weight: 600; }
+.menu summary::-webkit-details-marker { display: none; }
+.menu-panel { position: absolute; right: 0; top: calc(100% + 8px); width: min(390px, calc(100vw - 32px)); z-index: 2; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 30px #0003; padding: 14px; font-size: 13px; }
+.menu-panel p { margin: 8px 0; color: var(--muted); line-height: 1.5; }
+.menu-panel [data-template] { cursor: pointer; border-radius: 5px; padding: 2px 4px; }
+.menu-panel [data-template]:hover, .menu-panel [data-template]:focus-visible { background: var(--icon-hover); outline: none; }
+.menu-panel code { color: var(--text); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.menu-buttons { display: flex; flex-wrap: wrap; gap: 7px; }
+.menu-buttons button { font-size: 12px; padding: 7px 10px; }
+.turn.system .text { color: var(--muted); font-size: 13px; }
+dialog { width: min(1100px, 94vw); height: fit-content; max-height: calc(100dvh - 24px); overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 0; }
+dialog::backdrop { background: #0009; }
+#tasks-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+.task-head { flex: none; display: flex; justify-content: space-between; align-items: center; padding: 16px; border-bottom: 1px solid var(--border); }
+.task-head h2 { margin: 0; font-size: 17px; }
+.task-layout { display: grid; grid-template-columns: minmax(180px, 260px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: 0; }
+.task-list, .task-detail { overflow: auto; padding: 16px; }
+.task-list { border-right: 1px solid var(--border); }
+.task-list button { display: block; width: 100%; text-align: left; margin-bottom: 7px; background: transparent; color: var(--text); border: 1px solid var(--border); }
+.task-list button:hover { background: var(--icon-hover); }
+.task-list #task-sort { display: inline-flex; align-items: center; gap: 6px; width: auto; margin: 0 0 20px; padding: 6px 9px; color: var(--muted); background: transparent; border: 0; font-size: 12px; }
+.task-list #task-sort:hover { color: var(--text); background: var(--icon-hover); }
+#task-sort svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.task-meta { color: var(--muted); font-size: 13px; }
+.task-actions { display: flex; gap: 8px; margin: 12px 0; }
+.task-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.5; }
+#reset-dialog { width: min(460px, 92vw); }
+#prompts-dialog, #project-settings-dialog { width: min(720px, 92vw); }
+:is(#reset-dialog, #prompts-dialog, #project-settings-dialog) { padding: 16px; }
+:is(#reset-dialog, #prompts-dialog, #project-settings-dialog) h2 { margin: 0 0 6px; font-size: 17px; }
+#reset-roles { display: grid; gap: 6px; margin: 0; padding: 0; border: 0; }
+#reset-roles legend { margin-bottom: 4px; }
+#reset-dialog > p, #prompts-path, #project-settings-path { margin: 0 0 8px; overflow-wrap: anywhere; }
+:is(#reset-dialog, #prompts-dialog, #project-settings-dialog) .task-actions { margin: 8px 0 0; }
+#prompts-status:not(:empty), #reset-status:not(:empty) { margin: 8px 0 0; }
+:is(#prompts-path, #project-settings-path, #prompts-status, #reset-status):empty { display: none; }
+#project-settings-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
+#project-settings-fields .task-meta, #prompts-fields .task-meta { margin: 8px 0 0; }
+#project-settings-status { white-space: pre-line; overflow-wrap: anywhere; }
+#project-settings-status:not(:empty) { margin-top: 8px; }
+#project-settings-status ul { margin: 6px 0 0; padding-inline-start: 1.25rem; }
+.workflow-mode-guide { margin-top: 12px; font-size: 13px; }
+.workflow-mode-guide summary { width: fit-content; cursor: pointer; font-weight: 600; }
+.workflow-mode-guide dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; margin: 8px 0 0; }
+.workflow-mode-guide dt { font-weight: 600; }
+.workflow-mode-guide dd { margin: 0; }
+@media (max-width: 480px) { .workflow-mode-guide dl { display: block; } .workflow-mode-guide dd + dt { margin-top: 6px; } }
+.agent-setting-row { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(120px, 2fr) minmax(90px, 1fr); gap: 6px 10px; align-items: center; }
+.agent-setting-row + .agent-setting-row { margin-top: 5px; }
+.agent-setting-row input, #workflow-mode { min-width: 0; width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--form-border); border-radius: 7px; padding: 7px; font: inherit; }
+.agent-setting-row input { padding-block: 5px; }
+@media (max-width: 520px) { .agent-setting-row { grid-template-columns: 1fr 1fr; } .agent-setting-row strong { grid-column: span 2; } }
+#prompt-target { max-width: 100%; padding: 6px; }
+#prompt-text { field-sizing: content; min-height: 3lh; max-height: min(48dvh, 360px); margin-top: 8px; padding: 8px; border: 1px solid var(--form-border); border-radius: 8px; }
+#task-editor, #findings-editor { min-height: 340px; width: 100%; background: var(--bg); border: 1px solid var(--form-border); border-radius: 8px; padding: 12px; font-family: ui-monospace, monospace; }
+.task-review { border-top: 1px solid var(--border); margin-top: 18px; padding-top: 8px; }
+@media (max-width: 600px) { .task-layout { display: flex; flex-direction: column; } .task-list { max-height: min(150px, 30dvh); border-right: 0; border-bottom: 1px solid var(--border); } }
+#theme-toggle { position: absolute; inset-block-start: 4px; inset-inline-end: 4px; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; color: var(--muted); background: transparent; border: 0; }
+#theme-toggle:hover { color: var(--text); }
+@media (max-width: 520px) { header { padding-inline-start: 12px; gap: 8px; } }
+#theme-toggle:focus-visible { outline: 2px solid var(--button); outline-offset: 2px; }
+#theme-toggle svg[hidden] { display: none; }
+#theme-toggle svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+</style>
+</head>
+<body>
+<header><div><h1>Orchestrator chat</h1><p>Communicator · current project</p></div><div class="header-actions"><button type="button" id="open-tasks">Tasks</button><details class="menu"><summary>Actions</summary><div class="menu-panel"><div class="menu-buttons"><button type="button" data-command="/resume">Resume work</button><button type="button" data-command="/pause">Pause</button><button type="button" data-command="/status">Status</button><button type="button" id="open-prompts">Agent instructions…</button><button type="button" id="open-agent-intelligence">Agent intelligence…</button><button type="button" id="open-workflow-mode">Workflow mode…</button><button type="button" id="open-reset">Reset roles…</button></div><p>Double-click a command to insert a template; use Tab to move between fields.</p><p data-template="resume" tabindex="0" role="button"><code>/resume</code> · resume stopped work or continue the queue</p><p data-template="resume-role" tabindex="0" role="button"><code>/resume @reviewer #008</code> · resume a task with a role</p><p data-template="start" tabindex="0" role="button"><code>/start @worker #008 instructions</code> · start a role with guidance</p><p data-template="message" tabindex="0" role="button"><code>/message @reviewer text</code> · queue guidance for a role</p><p data-template="messages" tabindex="0" role="button"><code>/messages</code> · inspect queued guidance</p><p data-template="resetlimit" tabindex="0" role="button"><code>/resetlimit 008</code> · reset review limits for a stopped task</p><p data-template="recentlimit" tabindex="0" role="button"><code>/recentlimit latest</code> · reset the most recently worked-on task’s limits</p><p>Roles: worker, reviewer, independent_reviewer, coordinator.</p></div></details></div><button id="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"><svg id="moon-icon" aria-hidden="true" viewBox="0 0 24 24" hidden><path d="M20.5 14.1A8.5 8.5 0 0 1 9.9 3.5 8.5 8.5 0 1 0 20.5 14.1Z"/></svg><svg id="sun-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg></button></header>
+<main id="scroll"><div id="history" aria-live="polite"><p class="empty">Start a conversation with the Communicator.</p></div></main>
+<footer><form id="form"><textarea id="message" aria-label="Message to Communicator" placeholder="Write a message to Communicator…" maxlength="100000"></textarea><div class="actions"><span id="status">Enter to send · Shift+Enter for a new line</span><button id="send" type="submit">Send</button></div></form></footer>
+<dialog id="tasks-dialog"><div class="task-head"><h2>Tasks</h2><button type="button" id="close-tasks">Close</button></div><div class="task-layout"><nav class="task-list" aria-label="Tasks"><button id="task-sort" type="button" aria-label="Sort: number ascending. Click to change sort order" title="Click to change sort order"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M7 12h10m-7 5h4"/></svg><span id="task-sort-label">Number A–Z</span></button><div id="task-list"></div></nav><section id="task-detail" class="task-detail"><p>Select a task to view its details.</p></section></div></dialog>
+<dialog id="prompts-dialog" aria-labelledby="prompts-title">
+  <h2 id="prompts-title">Agent instructions</h2>
+  <p class="task-meta" id="prompts-path"></p>
+  <div id="prompts-fields" hidden>
+    <label for="prompt-target">Workflow phase or chat role</label>
+    <select id="prompt-target">
+      <optgroup label="Workflow phases">
+        <option value="phases.implement">Worker · implementation</option>
+        <option value="phases.worker_fix">Worker · fixes</option>
+        <option value="phases.working_review">Reviewer · review</option>
+        <option value="phases.reviewer_fix">Reviewer · fixes</option>
+        <option value="phases.independent_review">Independent reviewer · review</option>
+        <option value="phases.coordinator">Coordinator · decisions</option>
+      </optgroup>
+      <optgroup label="Chat roles">
+        <option value="chat.communicator">Communicator · chat</option>
+        <option value="chat.coordinator">Coordinator · chat</option>
+        <option value="chat.worker">Worker · chat</option>
+        <option value="chat.working_reviewer">Reviewer · chat</option>
+        <option value="chat.independent_reviewer">Independent reviewer · chat</option>
+      </optgroup>
+    </select>
+    <textarea id="prompt-text" rows="3" aria-label="Instruction text"></textarea>
+    <p class="task-meta">Saved instructions apply on the next phase or chat turn.</p>
+  </div>
+  <div class="task-actions">
+    <button type="button" id="save-prompts" disabled>Save</button>
+    <button type="button" id="cancel-prompts">Cancel</button>
+  </div>
+  <p id="prompts-status" role="status"></p>
+</dialog>
+<dialog id="project-settings-dialog" aria-labelledby="project-settings-title">
+  <h2 id="project-settings-title"></h2>
+  <p class="task-meta" id="project-settings-path"></p>
+  <form id="project-settings-form">
+    <fieldset id="project-settings-fields" aria-label="Settings" hidden></fieldset>
+    <div class="task-actions">
+      <button type="submit" id="save-project-settings" disabled>Save</button>
+      <button type="button" id="close-project-settings">Cancel</button>
+    </div>
+  </form>
+  <div id="project-settings-status" role="status"></div>
+</dialog>
+<dialog id="reset-dialog" aria-labelledby="reset-title">
+  <h2 id="reset-title">Reset roles</h2>
+  <p>Selected roles start fresh on their next call. Task progress and saved history are kept.</p>
+  <fieldset id="reset-roles">
+    <legend>Roles</legend>
+    <label><input type="checkbox" value="coordinator"> Coordinator</label>
+    <label><input type="checkbox" value="worker"> Worker</label>
+    <label><input type="checkbox" value="working_reviewer"> Reviewer</label>
+    <label><input type="checkbox" value="independent_reviewer"> Independent reviewer</label>
+    <label><input type="checkbox" value="communicator"> Communicator</label>
+  </fieldset>
+  <div class="task-actions">
+    <button type="button" id="reset-session" disabled>OK</button>
+    <button type="button" id="cancel-reset">Cancel</button>
+  </div>
+  <p id="reset-status" role="status"></p>
+</dialog>
+<script src="/assets/markdown-it-15.0.3.min.js"></script>
+<script>
+const markdown = typeof window.markdownit === 'function' ? window.markdownit({html: false, breaks: true}).disable('image') : null;
+const themeToggle = document.querySelector('#theme-toggle');
+const themePreference = window.matchMedia('(prefers-color-scheme: dark)');
+let themeOverride = null;
+try { const stored = localStorage.getItem('orchestrator-chat-theme'); if (stored === 'light' || stored === 'dark') themeOverride = stored; } catch (_) {}
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const label = theme === 'dark' ? 'Dark mode active. Switch to light mode' : 'Light mode active. Switch to dark mode';
+  themeToggle.setAttribute('aria-label', label); themeToggle.title = label;
+  document.querySelector('#sun-icon').toggleAttribute('hidden', theme !== 'light');
+  document.querySelector('#moon-icon').toggleAttribute('hidden', theme !== 'dark');
+}
+applyTheme(themeOverride || (themePreference.matches ? 'dark' : 'light'));
+themeToggle.addEventListener('click', () => {
+  themeOverride = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  try { localStorage.setItem('orchestrator-chat-theme', themeOverride); } catch (_) {}
+  applyTheme(themeOverride);
+});
+themePreference.addEventListener('change', event => { if (!themeOverride) applyTheme(event.matches ? 'dark' : 'light'); });
+const token = '__CHAT_TOKEN__';
+function requestDialogClose(dialog) {
+  if (typeof dialog.requestClose === 'function') dialog.requestClose();
+  else if (dialog.dispatchEvent(new Event('cancel', {cancelable: true}))) dialog.close();
+}
+for (const dialog of document.querySelectorAll('dialog')) {
+  const outside = event => {
+    if (event.target !== dialog) return false;
+    const bounds = dialog.getBoundingClientRect();
+    return event.clientX < bounds.left || event.clientX >= bounds.right ||
+      event.clientY < bounds.top || event.clientY >= bounds.bottom;
+  };
+  let startedOutside = false;
+  dialog.addEventListener('pointerdown', event => { startedOutside = outside(event); });
+  dialog.addEventListener('click', event => {
+    if (startedOutside && outside(event)) requestDialogClose(dialog);
+    startedOutside = false;
+  });
+}
+
+function postSettings(url, data) {
+  return taskRequest(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-Chat-Token': token},
+    body: JSON.stringify(data)
+  });
+}
+
+const promptsDialog = document.querySelector('#prompts-dialog');
+const promptsFields = document.querySelector('#prompts-fields');
+const promptTarget = document.querySelector('#prompt-target');
+const promptText = document.querySelector('#prompt-text');
+const promptsStatus = document.querySelector('#prompts-status');
+const promptsPath = document.querySelector('#prompts-path');
+const savePrompts = document.querySelector('#save-prompts');
+const cancelPrompts = document.querySelector('#cancel-prompts');
+let promptSnapshot = null;
+let promptDraft = null;
+let promptLoad = 0;
+
+document.querySelector('#open-prompts').addEventListener('click', async () => {
+  document.querySelector('.menu').open = false;
+  const load = ++promptLoad;
+  promptsFields.hidden = true;
+  savePrompts.disabled = true;
+  promptsPath.textContent = '';
+  promptsStatus.textContent = 'Loading…';
+  promptsDialog.showModal();
+  try {
+    const snapshot = await taskRequest('/api/agent-prompts');
+    if (!promptsDialog.open || load !== promptLoad) return;
+    promptSnapshot = snapshot;
+    promptDraft = structuredClone(snapshot.prompts);
+    promptsPath.textContent = snapshot.path;
+    showPrompt();
+    promptsFields.hidden = false;
+    promptsStatus.textContent = '';
+  } catch (error) {
+    if (load === promptLoad) promptsStatus.textContent = error.message;
+  }
+});
+
+function showPrompt() {
+  const [section, key] = promptTarget.value.split('.');
+  promptText.value = promptDraft[section][key];
+}
+promptTarget.addEventListener('change', showPrompt);
+promptText.addEventListener('input', () => {
+  const [section, key] = promptTarget.value.split('.');
+  promptDraft[section][key] = promptText.value;
+  savePrompts.disabled = false;
+  promptsStatus.textContent = '';
+});
+cancelPrompts.addEventListener('click', () => promptsDialog.close());
+promptsDialog.addEventListener('cancel', event => {
+  if (cancelPrompts.disabled) event.preventDefault();
+});
+savePrompts.addEventListener('click', async () => {
+  const changes = {};
+  for (const [section, entries] of Object.entries(promptDraft)) {
+    for (const [key, value] of Object.entries(entries)) {
+      if (value === promptSnapshot.prompts[section][key]) continue;
+      if (!value.trim()) {
+        promptTarget.value = section + '.' + key;
+        showPrompt();
+        promptText.focus();
+        promptsStatus.textContent = 'Enter an instruction before saving.';
+        return;
+      }
+      (changes[section] ??= {})[key] = value;
+    }
+  }
+  if (!Object.keys(changes).length) {
+    promptsDialog.close();
+    return;
+  }
+  savePrompts.disabled = cancelPrompts.disabled = promptTarget.disabled = promptText.disabled = true;
+  try {
+    await postSettings('/api/agent-prompts', {changes, version: promptSnapshot.version});
+    promptsDialog.close();
+  } catch (error) {
+    promptsStatus.textContent = error.message;
+    savePrompts.disabled = false;
+  } finally {
+    cancelPrompts.disabled = promptTarget.disabled = promptText.disabled = false;
+  }
+});
+
+const settingsDialog = document.querySelector('#project-settings-dialog');
+const settingsFields = document.querySelector('#project-settings-fields');
+const settingsSave = document.querySelector('#save-project-settings');
+const settingsStatus = document.querySelector('#project-settings-status');
+const settingsClose = document.querySelector('#close-project-settings');
+const settingsPath = document.querySelector('#project-settings-path');
+const settingsTitle = document.querySelector('#project-settings-title');
+const roleLabels = {
+  worker: 'Worker', working_reviewer: 'Working reviewer', independent_reviewer: 'Independent reviewer',
+  coordinator: 'Coordinator', communicator: 'Communicator'
+};
+const modeDescriptions = {
+  rigorous: 'Implement changes, review the code, and run the required tests.',
+  review_only: 'Implement changes and review the code. Any remaining tests stay marked tests_pending.',
+  tests_only: 'Run the required tests on already implemented tasks. Any outstanding code review stays marked review_pending.',
+  implement_only: 'Implement changes and leave both review_pending and tests_pending.'
+};
+let settingsSnapshot, settingsEndpoint, readSettings, settingsLoad = 0;
+let settingsSaving = false;
+
+function intelligenceFields(data) {
+  const header = document.createElement('div'); header.className = 'agent-setting-row settings-column-headings';
+  for (const label of ['Role', 'Model', 'Reasoning effort']) {
+    const item = document.createElement('span'); item.textContent = label; header.append(item);
+  }
+  settingsFields.append(header);
+  const rows = [];
+  for (const [role, values] of Object.entries(data.roles)) {
+    const row = document.createElement('div'); row.className = 'agent-setting-row';
+    const name = document.createElement('strong'); name.textContent = roleLabels[role]; row.append(name);
+    const inputs = {};
+    for (const [key, label] of [['model', 'model'], ['reasoning_effort', 'reasoning effort']]) {
+      const input = document.createElement('input');
+      input.type = "text"; input.value = values[key]; input.required = true; input.maxLength = 200; input.spellcheck = false;
+      input.setAttribute('aria-label', roleLabels[role] + ' ' + label);
+      row.append(input); inputs[key] = input;
+    }
+    rows.push([role, inputs]); settingsFields.append(row);
+  }
+  if (data.communicator_inherits) {
+    const note = document.createElement('p'); note.className = 'task-meta';
+    note.textContent = 'The Communicator inherits the Coordinator’s settings until you give it its own.';
+    settingsFields.append(note);
+  }
+  return () => {
+    const changes = {};
+    for (const [role, inputs] of rows) {
+      const settings = {model: inputs.model.value.trim(), reasoning_effort: inputs.reasoning_effort.value.trim()};
+      if (Object.keys(settings).some(key => settings[key] !== data.roles[role][key])) changes[role] = settings;
+    }
+    return {changes};
+  };
+}
+
+function modeFields(data) {
+  const label = document.createElement('label'); label.htmlFor = 'workflow-mode'; label.textContent = 'Mode';
+  const select = document.createElement('select'); select.id = 'workflow-mode';
+  for (const [value, text] of Object.entries(data.modes)) select.add(new Option(text, value));
+  select.value = data.mode;
+  const guide = document.createElement('details'); guide.className = 'workflow-mode-guide';
+  const summary = document.createElement('summary'); summary.textContent = 'What each mode does';
+  const descriptions = document.createElement('dl');
+  for (const [value, name] of Object.entries(data.modes)) {
+    const term = document.createElement('dt'); term.textContent = value === 'rigorous' ? name + ' (default)' : name;
+    const description = document.createElement('dd'); description.textContent = modeDescriptions[value];
+    descriptions.append(term, description);
+  }
+  const note = document.createElement('p'); note.className = 'task-meta';
+  note.textContent = 'A task is complete after code review and required tests both pass. Review only and Implementation only let dependent work proceed while verification is pending.';
+  guide.append(summary, descriptions, note);
+  settingsFields.append(label, select, guide);
+  return () => ({mode: select.value});
+}
+
+function showProjectFields(data) {
+  settingsSnapshot = data;
+  settingsPath.textContent = data.path;
+  settingsFields.replaceChildren();
+  readSettings = settingsEndpoint === '/api/agent-intelligence' ? intelligenceFields(data) : modeFields(data);
+  settingsFields.hidden = false;
+}
+async function openProjectSettings(endpoint, title, saveLabel) {
+  document.querySelector('.menu').open = false;
+  const load = ++settingsLoad;
+  settingsEndpoint = endpoint;
+  settingsTitle.textContent = title;
+  settingsSave.textContent = saveLabel;
+  settingsSave.disabled = true;
+  settingsFields.hidden = true;
+  settingsPath.textContent = '';
+  settingsStatus.textContent = 'Loading…';
+  settingsDialog.showModal();
+  try {
+    const data = await taskRequest(endpoint);
+    if (load !== settingsLoad || !settingsDialog.open) return;
+    showProjectFields(data);
+    settingsStatus.textContent = '';
+  } catch (error) {
+    if (load === settingsLoad) settingsStatus.textContent = error.message;
+  }
+}
+document.querySelector('#open-agent-intelligence').addEventListener('click', () =>
+  openProjectSettings('/api/agent-intelligence', 'Agent intelligence', 'Validate and save'));
+document.querySelector('#open-workflow-mode').addEventListener('click', () =>
+  openProjectSettings('/api/workflow-mode', 'Workflow mode', 'Save'));
+settingsClose.addEventListener('click', () => requestDialogClose(settingsDialog));
+settingsDialog.addEventListener('cancel', event => { if (settingsSaving) event.preventDefault(); });
+settingsFields.addEventListener('input', () => {
+  settingsSave.disabled = false;
+  settingsStatus.textContent = '';
+});
+document.querySelector('#project-settings-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (settingsSave.disabled) return;
+  const edit = readSettings();
+  const intelligence = settingsEndpoint === '/api/agent-intelligence';
+  if (intelligence && !Object.keys(edit.changes).length) { settingsSave.disabled = true; return; }
+  settingsSaving = settingsSave.disabled = settingsFields.disabled = settingsClose.disabled = true;
+  settingsStatus.textContent = intelligence ? 'Validating model and reasoning settings…' : 'Saving…';
+  try {
+    showProjectFields(await postSettings(settingsEndpoint, {...edit, version: settingsSnapshot.version}));
+    settingsStatus.textContent = intelligence ? 'Validated and saved.' : 'Saved. Applies to the next task or resume.';
+  } catch (error) {
+    settingsStatus.textContent = error.message;
+    if (Array.isArray(error.findings) && error.findings.length) {
+      const list = document.createElement('ul');
+      for (const finding of error.findings) {
+        const item = document.createElement('li');
+        item.textContent = finding;
+        list.append(item);
+      }
+      settingsStatus.append(list);
+    }
+    settingsSave.disabled = false;
+  } finally {
+    settingsSaving = settingsFields.disabled = settingsClose.disabled = false;
+  }
+});
+
+const resetDialog = document.querySelector('#reset-dialog');
+const resetButton = document.querySelector('#reset-session');
+const cancelReset = document.querySelector('#cancel-reset');
+const resetStatus = document.querySelector('#reset-status');
+const resetRoles = document.querySelector('#reset-roles');
+const roleCheckboxes = [...resetRoles.querySelectorAll('input')];
+document.querySelector('#open-reset').addEventListener('click', () => {
+  document.querySelector('.menu').open = false;
+  for (const box of roleCheckboxes) box.checked = false;
+  resetButton.disabled = true;
+  resetStatus.textContent = '';
+  resetDialog.showModal();
+});
+resetRoles.addEventListener('change', () => {
+  resetButton.disabled = !roleCheckboxes.some(box => box.checked);
+  resetStatus.textContent = '';
+});
+cancelReset.addEventListener('click', () => resetDialog.close());
+resetDialog.addEventListener('cancel', event => {
+  if (cancelReset.disabled) event.preventDefault();
+});
+resetButton.addEventListener('click', async () => {
+  const roles = roleCheckboxes.filter(box => box.checked).map(box => box.value);
+  resetButton.disabled = cancelReset.disabled = resetRoles.disabled = true;
+  resetStatus.textContent = '';
+  try {
+    const result = await postSettings('/api/reset-roles', {roles});
+    if (result.reset) resetDialog.close();
+    else resetStatus.textContent = 'No saved sessions for the selected roles.';
+  } catch (error) {
+    resetStatus.textContent = error.message;
+  } finally {
+    resetButton.disabled = cancelReset.disabled = resetRoles.disabled = false;
+  }
+});
+
+const taskDialog = document.querySelector('#tasks-dialog'), taskList = document.querySelector('#task-list'), taskDetail = document.querySelector('#task-detail');
+let selectedTask = null, taskEditing = false, findingsEditing = false, taskEntries = [];
+const taskSort = document.querySelector('#task-sort');
+const sortModes = [{value:'number-asc', label:'Number A–Z', description:'number ascending'}, {value:'number-desc', label:'Number Z–A', description:'number descending'}, {value:'date-desc', label:'Newest', description:'last agent activity, newest first'}, {value:'date-asc', label:'Oldest', description:'last agent activity, oldest first'}];
+let sortIndex = 0;
+async function taskRequest(url, options) {
+  const response = await fetch(url, options); const data = await response.json();
+  if (!response.ok) {
+    const error = new Error(data.error || 'Request failed');
+    error.findings = data.findings;
+    throw error;
+  }
+  return data;
+}
+function taskButton(label, action) { const button = document.createElement('button'); button.type = 'button'; button.textContent = label; button.addEventListener('click', action); return button; }
+function renderTask() {
+  taskDetail.replaceChildren(); if (!selectedTask) return;
+  const title = document.createElement('h2'); title.textContent = selectedTask.task.file; taskDetail.append(title);
+  const meta = document.createElement('p'); meta.className = 'task-meta'; meta.textContent = 'Status: ' + taskStatus(selectedTask.task) + (selectedTask.task.phase ? ' · Phase: ' + selectedTask.task.phase : ''); taskDetail.append(meta);
+  const actions = document.createElement('div'); actions.className = 'task-actions'; taskDetail.append(actions);
+  const content = document.createElement(taskEditing ? 'textarea' : 'div');
+  if (taskEditing) {
+    content.id = 'task-editor';
+    content.value = selectedTask.editable_content;
+    content.setAttribute('aria-label', 'Task description Markdown');
+  } else {
+    content.className = 'turn';
+    const preview = document.createElement(markdown ? 'div' : 'pre');
+    preview.className = 'text';
+    if (markdown) preview.innerHTML = markdown.render(selectedTask.editable_content);
+    else preview.textContent = selectedTask.editable_content;
+    content.append(preview);
+  }
+  if (taskEditing) {
+    actions.append(taskButton('Save', async () => { try { selectedTask = await taskRequest('/api/task', {method:'POST', headers:{'Content-Type':'application/json','X-Chat-Token':token}, body:JSON.stringify({id:selectedTask.task.id, content:content.value, version:selectedTask.version})}); taskEditing = false; renderTask(); await loadTasks(); } catch (error) { alert(error.message); } }));
+    actions.append(taskButton('Discard', () => { taskEditing = false; renderTask(); }));
+  } else if (!findingsEditing) actions.append(taskButton('Edit', () => { taskEditing = true; renderTask(); }));
+  taskDetail.append(content);
+  const findings = document.createElement('section'); findings.className = 'task-review';
+  const heading = document.createElement('h3'); heading.textContent = 'Review findings'; findings.append(heading);
+  if (selectedTask.has_state) {
+    const label = document.createElement('strong'); label.textContent = 'Current review notes for the next agent'; findings.append(label);
+    const text = document.createElement(findingsEditing ? 'textarea' : 'pre');
+    if (findingsEditing) { text.id = 'findings-editor'; text.value = selectedTask.feedback; text.setAttribute('aria-label', 'Review notes'); }
+    else text.textContent = selectedTask.feedback || '(No current notes)';
+    findings.append(text);
+    const controls = document.createElement('div'); controls.className = 'task-actions';
+    if (findingsEditing) {
+      controls.append(taskButton('Save findings', async () => { try { selectedTask = await taskRequest('/api/findings', {method:'POST', headers:{'Content-Type':'application/json','X-Chat-Token':token}, body:JSON.stringify({id:selectedTask.task.id, content:text.value, version:selectedTask.feedback_version})}); findingsEditing = false; renderTask(); await loadTasks(); } catch (error) { alert(error.message); } }));
+      controls.append(taskButton('Discard findings', () => { findingsEditing = false; renderTask(); }));
+    } else if (!taskEditing) controls.append(taskButton('Edit findings', () => { findingsEditing = true; renderTask(); }));
+    findings.append(controls);
+  }
+  for (const review of selectedTask.reviews) { const label = document.createElement('strong'); label.textContent = review.role.replaceAll('_', ' ') + ' · attempt ' + review.attempt; const text = document.createElement('pre'); text.textContent = review.text; findings.append(label, text); }
+  if (!selectedTask.has_state && !selectedTask.reviews.length) { const empty = document.createElement('p'); empty.textContent = 'No recorded review findings.'; findings.append(empty); }
+  taskDetail.append(findings);
+
+}
+function taskStatus(task) {
+  const pending = ['review_pending', 'tests_pending'].filter(key => task[key]);
+  if (pending.length && ['review_pending', 'tests_pending'].includes(task.status)) return pending.join(' · ');
+  return [task.status, ...pending].join(' · ');
+}
+function renderTaskList() {
+  taskList.replaceChildren();
+  const byNumber = (a, b) => a.id.localeCompare(b.id, undefined, {numeric: true, sensitivity: 'base'});
+  const tasks = [...taskEntries].sort((a, b) => {
+    if (sortModes[sortIndex].value === 'number-desc') return byNumber(b, a);
+    if (sortModes[sortIndex].value.startsWith('date-')) {
+      if (a.last_activity == null) return b.last_activity == null ? byNumber(a, b) : 1;
+      if (b.last_activity == null) return -1;
+      const difference = sortModes[sortIndex].value === 'date-desc' ? b.last_activity - a.last_activity : a.last_activity - b.last_activity;
+      return difference || byNumber(a, b);
+    }
+    return byNumber(a, b);
+  });
+  for (const task of tasks) { const button = taskButton(task.id + ' · ' + taskStatus(task), async () => { if ((taskEditing || findingsEditing) && !confirm('Discard unsaved changes?')) return; try { selectedTask = await taskRequest('/api/task?id=' + encodeURIComponent(task.id)); taskEditing = false; findingsEditing = false; renderTask(); } catch (error) { alert(error.message); } }); button.title = task.file + (task.last_activity == null ? '' : ' · Last activity ' + new Date(task.last_activity * 1000).toLocaleString()); taskList.append(button); }
+}
+async function loadTasks() {
+  const data = await taskRequest('/api/tasks'); taskEntries = data.tasks; renderTaskList();
+}
+taskSort.addEventListener('click', async () => {
+  sortIndex = (sortIndex + 1) % sortModes.length;
+  const mode = sortModes[sortIndex];
+  document.querySelector('#task-sort-label').textContent = mode.label;
+  taskSort.setAttribute('aria-label', 'Sort: ' + mode.description + '. Click to change sort order');
+  try { await loadTasks(); } catch (error) { alert(error.message); }
+});
+document.querySelector('#open-tasks').addEventListener('click', async () => { try { await loadTasks(); taskDialog.showModal(); } catch (error) { alert(error.message); } });
+document.querySelector('#close-tasks').addEventListener('click', () => requestDialogClose(taskDialog));
+taskDialog.addEventListener('cancel', event => { if ((taskEditing || findingsEditing) && !confirm('Discard unsaved changes?')) event.preventDefault(); else { taskEditing = false; findingsEditing = false; } });
+
+const form = document.querySelector('#form'), input = document.querySelector('#message');
+const history = document.querySelector('#history'), status = document.querySelector('#status');
+const send = document.querySelector('#send'), scroll = document.querySelector('#scroll');
+let busy = false, sending = false, last = '';
+function copyButton(label, getText) {
+  const button = document.createElement('button');
+  button.type = 'button'; button.className = 'copy-button';
+  button.setAttribute('aria-label', label); button.title = label;
+  button.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
+  button.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(getText());
+      button.title = 'Copied'; button.setAttribute('aria-label', 'Copied');
+      setTimeout(() => { button.title = label; button.setAttribute('aria-label', label); }, 1800);
+    } catch (_) {
+      button.title = 'Copy failed'; button.setAttribute('aria-label', 'Copy failed');
+    }
+  });
+  return button;
+}
+let snippet = null;
+const commandTemplates = {
+  resume: {text: '/resume', fields: []},
+  'resume-role': {text: '/resume @ # ', fields: [{after: '@'}, {after: '#', optional: true}]},
+  start: {text: '/start @ # ', fields: [{after: '@'}, {after: '#', optional: true}, {end: true}]},
+  message: {text: '/message @ ', fields: [{after: '@'}, {end: true}]},
+  messages: {text: '/messages', fields: []},
+  resetlimit: {text: '/resetlimit ', fields: [{end: true}]},
+  recentlimit: {text: '/recentlimit latest', fields: []}
+};
+function insertTemplate(name) {
+  const template = commandTemplates[name];
+  if (!template) return;
+  const separator = input.value && !input.value.endsWith('\n') ? '\n' : '';
+  const base = input.value.length + separator.length;
+  input.value += separator + template.text;
+  send.disabled = sending || (busy && !isCommand(input.value));
+  const fields = template.fields.map(field => {
+    const pos = base + (field.end ? template.text.length : template.text.indexOf(field.after) + 1);
+    return {start: pos, end: pos, optional: !!field.optional};
+  });
+  snippet = fields.length ? {fields, active: 0, previous: input.value} : null;
+  document.querySelector('.menu').open = false;
+  input.focus();
+  const pos = fields.length ? fields[0].start : input.value.length;
+  input.setSelectionRange(pos, pos);
+}
+document.querySelectorAll('[data-template]').forEach(item => {
+  item.addEventListener('dblclick', () => insertTemplate(item.dataset.template));
+  item.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); insertTemplate(item.dataset.template); } });
+});
+input.addEventListener('input', () => {
+  if (!snippet) return;
+  const old = snippet.previous, value = input.value;
+  let start = 0;
+  while (start < old.length && start < value.length && old[start] === value[start]) start++;
+  let oldEnd = old.length, newEnd = value.length;
+  while (oldEnd > start && newEnd > start && old[oldEnd - 1] === value[newEnd - 1]) { oldEnd--; newEnd--; }
+  const field = snippet.fields[snippet.active];
+  if (start < field.start || oldEnd > field.end) { snippet = null; return; }
+  const delta = (newEnd - start) - (oldEnd - start);
+  field.end += delta;
+  for (let i = snippet.active + 1; i < snippet.fields.length; i++) {
+    snippet.fields[i].start += delta; snippet.fields[i].end += delta;
+  }
+  snippet.previous = value;
+});
+function nextTemplateField(event) {
+  if (!snippet || event.key !== 'Tab' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return false;
+  event.preventDefault();
+  const field = snippet.fields[snippet.active];
+  if (field.optional && field.start === field.end && input.value[field.start - 1] === '#') {
+    const marker = field.start - 1;
+    const from = marker > 0 && input.value[marker - 1] === ' ' ? marker - 1 : marker;
+    const removed = field.start - from;
+    input.value = input.value.slice(0, from) + input.value.slice(field.start);
+    for (let i = snippet.active + 1; i < snippet.fields.length; i++) {
+      snippet.fields[i].start -= removed; snippet.fields[i].end -= removed;
+    }
+    field.start = field.end = from;
+    snippet.previous = input.value;
+  }
+  snippet.active++;
+  if (snippet.active < snippet.fields.length) {
+    const next = snippet.fields[snippet.active]; input.setSelectionRange(next.start, next.end);
+  } else {
+    snippet = null; input.setSelectionRange(input.value.length, input.value.length);
+  }
+  return true;
+}
+function render(state) {
+  const next = JSON.stringify([state.messages, state.busy, state.workflow_running, state.task, state.role]);
+  if (next !== last) {
+    const follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
+    history.replaceChildren();
+    if (!state.messages.length) { const empty = document.createElement('p'); empty.className = 'empty'; empty.textContent = 'Start a conversation with the Communicator.'; history.append(empty); }
+    const turns = [];
+    for (const message of state.messages) {
+      const previous = turns[turns.length - 1];
+      if (!['user', 'system', 'error'].includes(message.role) && previous && previous.role === message.role) previous.blocks.push(message.text);
+      else turns.push({role: message.role, blocks: [message.text]});
+    }
+    for (const message of turns) {
+      const turn = document.createElement('section'); turn.className = 'turn ' + message.role;
+      const label = document.createElement('div'); label.className = 'label'; label.textContent = ({user: 'You', error: 'Error', system: 'Workflow', assistant: 'Coordinator', communicator: 'Communicator', coordinator: 'Coordinator', worker: 'Worker', working_reviewer: 'Reviewer', independent_reviewer: 'Independent reviewer'})[message.role] || message.role;
+      const heading = document.createElement('div'); heading.className = 'turn-heading';
+      heading.append(label, copyButton('Copy message as Markdown', () => message.blocks.join('\n\n')));
+      const text = document.createElement('div'); text.className = 'text';
+      for (const content of message.blocks) {
+        const block = document.createElement('div'); block.className = 'text-block';
+        if (markdown) block.innerHTML = markdown.render(content); else block.textContent = content;
+        for (const pre of block.querySelectorAll('pre')) {
+          const code = pre.querySelector('code');
+          if (code) pre.append(copyButton('Copy code', () => code.textContent));
+        }
+        text.append(block);
+      }
+      turn.append(heading, text); history.append(turn);
+    }
+    const activities = [];
+    if (state.busy) activities.push('Communicator is responding…');
+    if (state.workflow_running) activities.push(state.role ? state.role.replaceAll('_', ' ') + ' is working…' : 'Workflow is running…');
+    for (const label of activities) {
+      const activity = document.createElement('div'); activity.className = 'activity'; activity.setAttribute('role', 'status');
+      const spinner = document.createElement('span'); spinner.className = 'spinner'; spinner.setAttribute('aria-hidden', 'true');
+      activity.append(spinner, document.createTextNode(label)); history.append(activity);
+    }
+    last = next; if (follow) scroll.scrollTop = scroll.scrollHeight;
+  }
+  busy = state.busy;
+  send.disabled = sending || (busy && !isCommand(input.value));
+  status.textContent = state.workflow_running ? 'Use /message @role to send guidance directly' : 'Enter to send · Shift+Enter for a new line';
+}
+function isCommand(text) { return text.trimStart().startsWith('/'); }
+input.addEventListener('input', () => { send.disabled = sending || (busy && !isCommand(input.value)); });
+async function refresh() {
+  try { const response = await fetch('/api/state'); if (!response.ok) throw new Error(); render(await response.json()); }
+  catch { status.textContent = 'Connection lost. Retrying…'; send.disabled = true; }
+}
+async function sendText(text) {
+  const command = isCommand(text);
+  if (!text.trim() || sending || (busy && !command)) return false;
+  sending = true; send.disabled = true; status.textContent = 'Sending…';
+  try {
+    const response = await fetch(command ? '/api/command' : '/api/messages', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Chat-Token': token}, body: JSON.stringify(command ? {command: text} : {message: text})});
+    const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Could not send message.');
+    await refresh(); return true;
+  } catch (error) { status.textContent = error.message; return false; }
+  finally { sending = false; send.disabled = busy && !isCommand(input.value); }
+}
+form.addEventListener('submit', async event => {
+  event.preventDefault(); const text = input.value;
+  if (await sendText(text) && input.value === text) { input.value = ''; snippet = null; send.disabled = busy; }
+});
+document.querySelectorAll('[data-command]').forEach(button => button.addEventListener('click', () => {
+  document.querySelector('.menu').open = false;
+  sendText(button.dataset.command);
+}));
+input.addEventListener('keydown', event => { if (nextTemplateField(event)) return; if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); } });
+refresh(); setInterval(refresh, 500);
+</script>
+</body>
+</html>

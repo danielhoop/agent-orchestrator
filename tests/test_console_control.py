@@ -1,10 +1,63 @@
 """Interactive command queue checks."""
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 import agent_orchestrator as runner
+
+
+class EntryPointTests(unittest.TestCase):
+    def test_web_project_bootstraps_defaults_and_preserves_existing_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / 'New Project'
+            project.mkdir()
+            with patch('agent_chat_web.serve') as serve:
+                self.assertEqual(runner.main(['web', '--project', str(project), '--no-browser']), 0)
+                config = serve.call_args.args[1]
+                self.assertEqual(Path(config['task_dir']), project / 'tasks')
+                self.assertEqual(config['schedule'], 'dependencies')
+                self.assertTrue((project / 'tasks').is_dir())
+                path = project / 'agent_orchestrator_config.json'
+                original = path.read_bytes()
+                self.assertEqual(json.loads(original)['task_dir'], 'tasks')
+                self.assertEqual(runner.main(['web', '--project', str(project), '--no-browser']), 0)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse((project / 'tasks' / '_completed.md').exists())
+
+    def test_default_web_and_explicit_shell_entry_points(self):
+        config = {'project_dir': 'project'}
+        cases = [
+            (['--no-browser', '--port', '0'], 'web'),
+            (['web'], 'web'),
+            (['cli'], 'shell'),
+            (['console'], 'shell'),
+            (['--status'], 'execute'),
+            (['run', '--max-tasks', '1'], 'execute'),
+            (['resume', '026'], 'execute'),
+        ]
+        for argv, expected in cases:
+            with (self.subTest(argv=argv),
+                  patch.object(runner, 'resolve_config', return_value=config),
+                  patch.object(runner, 'runner_lock', return_value=nullcontext()),
+                  patch.object(runner, 'interactive_console') as shell,
+                  patch.object(runner, 'execute') as execute,
+                  patch('agent_chat_web.serve') as web):
+                self.assertEqual(runner.main(argv), 0)
+                handlers = {'web': web, 'shell': shell, 'execute': execute}
+                for mode, handler in handlers.items():
+                    self.assertEqual(handler.call_count, int(mode == expected))
+                args = handlers[expected].call_args.args[0]
+                if '--port' in argv:
+                    self.assertEqual(web.call_args.args[2], 0)
+                    self.assertTrue(args.no_browser)
+                if '--status' in argv:
+                    self.assertTrue(args.status)
+                if '--max-tasks' in argv:
+                    self.assertEqual(args.max_tasks, 1)
+                if argv[0] == 'resume':
+                    self.assertEqual(args.resume_task, '026')
 
 
 class ConsoleTests(unittest.TestCase):
@@ -17,6 +70,110 @@ class ConsoleTests(unittest.TestCase):
             for command in ('/message', '/messages', '/messagequeue', '/edit', '/delete', '/status', '/pause', '/stop', '/resetlimit', '/help'):
                 self.assertIn(command, help_text)
             self.assertIn('resume TASK_NUMBER', help_text)
+            for role in ('worker', 'reviewer', 'working_reviewer', 'independent_reviewer', 'coordinator', 'orchestrator'):
+                self.assertIn(role, help_text)
+
+    def test_orchestrator_alias_and_invalid_role_help(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control = runner.ConsoleControl(Path(directory) / 'console.json')
+            with patch('builtins.print') as output:
+                control.command('/message @orchestrator reset the limit for task 027')
+                control.command('/message@orchestrator another instruction')
+                control.command('/message orchestrator third instruction')
+                control.command('/message @unknown text')
+            self.assertEqual([m['role'] for m in control.data['messages']], ['coordinator'] * 3)
+            self.assertIn('Roles:', output.call_args.args[0])
+            self.assertIn('orchestrator', output.call_args.args[0])
+
+    def test_standalone_chat_conversation_does_not_start_tasks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control = runner.ConsoleControl(Path(directory) / 'console.json')
+            calls, launches = [], []
+            control.chat = lambda role, message, task, isolated: calls.append((role, message))
+            control.launch = lambda role, task: launches.append((role, task))
+            with patch('builtins.print'):
+                control.command('/chat @orchestrator')
+                control.command('What is the status?')
+                control.command('What should we do next?')
+                control.command('/endchat')
+                control.command('outside chat')
+            self.assertEqual(calls, [('coordinator', 'What is the status?'),
+                                     ('coordinator', 'What should we do next?')])
+            self.assertEqual(launches, [])
+            self.assertEqual(control.data['messages'], [])
+            self.assertIsNone(control.chat_role)
+
+    def test_multiline_draft_and_paste_are_single_messages(self):
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            control = runner.ConsoleControl(Path(directory) / 'console.json')
+            calls = []
+            control.chat = lambda role, message, task, isolated: calls.append(message)
+            control.launch = lambda role, task: None
+            commands = io.StringIO('/chat @worker\n/multiline\nfirst line\n\n/quit\nlast line\n/send\n'
+                                   '/multiline\ndiscarded\n/cancel\n'
+                                   '\x1b[200~pasted first\n/pause\npasted last\x1b[201~\n/endchat\n/quit\n')
+            with patch.object(runner.sys, 'stdin', commands), patch('builtins.print'):
+                control.read_console()
+            self.assertEqual(calls, ['first line\n\n/quit\nlast line', 'pasted first\n/pause\npasted last'])
+            self.assertFalse(control.data['pause'])
+
+    def test_paste_can_be_submitted_without_end_marker(self):
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            control = runner.ConsoleControl(Path(directory) / 'console.json')
+            calls = []
+            control.chat = lambda role, message, task, isolated: calls.append(message)
+            control.launch = lambda role, task: None
+            commands = io.StringIO('/chat @worker\n\x1b[200~first\nsecond\n\n/send\n'
+                                   '\x1b[200~cancelled\n/cancel\n'
+                                   '\x1b[200~last\x1b[201~/send\n/endchat\n/quit\n')
+            with patch.object(runner.sys, 'stdin', commands), patch('builtins.print'):
+                control.read_console()
+            self.assertEqual(calls, ['first\nsecond', 'last'])
+
+    def test_incomplete_paste_is_not_sent(self):
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            control = runner.ConsoleControl(Path(directory) / 'console.json')
+            calls = []
+            control.chat = lambda *args: calls.append(args)
+            control.launch = lambda role, task: None
+            with patch.object(runner.sys, 'stdin', io.StringIO('/chat @worker\n\x1b[200~unfinished\n')), patch('builtins.print'):
+                control.read_console()
+            self.assertEqual(calls, [])
+
+    def test_start_and_resume_accept_optional_guidance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control = runner.ConsoleControl(Path(directory) / 'console.json')
+            calls = []
+            control.launch = lambda role, task: calls.append((role, task))
+            with patch('builtins.print'):
+                control.command('/start reviewer 027 Check the failing tests')
+                control.command('/resume coordinator 028 Continue the task')
+                control.command('/start worker 029')
+                control.command('/start worker')
+            self.assertEqual(calls, [('working_reviewer', '027'), ('coordinator', '028'),
+                                     ('worker', '029'), ('worker', None)])
+            self.assertEqual([m['text'] for m in control.data['messages']],
+                             ['Check the failing tests', 'Continue the task'])
+
+    def test_start_guidance_with_explicit_or_automatic_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control = runner.ConsoleControl(Path(directory) / 'console.json')
+            calls = []
+            control.launch = lambda role, task: calls.append((role, task))
+            with patch('builtins.print'):
+                control.command('/start @coordinator Resume where the last task has stopped. If there is a hard stop, reset it')
+                control.command('/start @reviewer #T027 Check the tests')
+                control.command('/resume @worker #028')
+                control.command('/start @worker T029 Continue')
+                control.command('/start @worker #bad Check')
+            self.assertEqual(calls, [('coordinator', None), ('working_reviewer', 'T027'),
+                                     ('worker', '028'), ('worker', 'T029')])
+            self.assertEqual([m['text'] for m in control.data['messages']],
+                             ['Resume where the last task has stopped. If there is a hard stop, reset it',
+                              'Check the tests', 'Continue'])
 
     def test_targeting_and_queue_audit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -106,6 +263,38 @@ class WorkflowConsoleTests(unittest.TestCase):
                 self.assertIn('recover this', calls[2][1])
                 self.assertEqual(args._console_control.data['messages'][0]['status'], 'delivered')
 
+    def test_new_guidance_reaches_interrupted_coordinator_before_decision(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '027-check.md'
+            task.write_text('# Check', encoding='utf-8')
+            config = {'auto_commit': False, 'task_group_sessions': [], 'tasks_per_session': 5,
+                      'initial_rework_by': 'worker', 'max_worker_loops': 1, 'max_reviewer_loops': 1,
+                      'roles': {r: {'model': 'test', 'reasoning_effort': 'medium'} for r in (*runner.ROLES, 'coordinator')}}
+            args = SimpleNamespace(codex='codex', resume_task=None)
+            calls = []
+            def invoke(command, role, prompt, *rest, **kwargs):
+                calls.append((role, prompt))
+                if role == 'worker' and len(calls) == 1:
+                    return 'BLOCKED', 'Needs decision'
+                if role == 'coordinator' and len(calls) == 2:
+                    raise RuntimeError('decision not recorded')
+                if role == 'coordinator':
+                    return 'CONTINUE_REVIEWER', 'Continue'
+                return 'PASS', 'verified'
+            with patch.object(runner, 'executable_command', return_value=[]), patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print'):
+                with self.assertRaisesRegex(RuntimeError, 'decision not recorded'):
+                    runner.execute_task(args, config, task, root / 'history')
+                args._console_control.command('/message @coordinator Continue with the reviewer')
+                args.resume_task = '027'
+                runner.execute_task(args, config, task, root / 'history')
+            self.assertEqual(calls[2][0], 'coordinator')
+            self.assertIn('Continue with the reviewer', calls[2][1])
+            self.assertEqual(args._console_control.data['messages'][0]['status'], 'delivered')
+
     def test_coordinator_followup_uses_fresh_recorded_decision(self):
         with tempfile.TemporaryDirectory() as directory:
             history = Path(directory)
@@ -123,6 +312,114 @@ class WorkflowConsoleTests(unittest.TestCase):
 
 
 class InteractiveEntryTests(unittest.TestCase):
+    def test_standalone_chat_reuses_session_without_workflow(self):
+        import io
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            config = {'task_dir': str(tasks), 'orch_history_dir': str(root / 'history'),
+                      'project_dir': str(root), 'roles': {r: {'model': 'test', 'reasoning_effort': 'medium'}
+                                                        for r in (*runner.ROLES, 'coordinator')}}
+            args = SimpleNamespace(codex='codex')
+            seen = []
+            def fake_call(command, role, prompt, settings, registry, registry_path, history, phase, kind):
+                seen.append((role, prompt, dict(registry['roles']), phase))
+                registry['roles'][role] = {'id': 'chat-session'}
+                runner.save(registry_path, registry)
+                return 'response'
+            commands = io.StringIO('/chat @coordinator\nHello\nFollow up\n/endchat\n/quit\n')
+            with (patch.object(runner.sys, 'stdin', commands),
+                  patch.object(runner, 'executable_command', return_value=['codex']),
+                  patch.object(runner, 'call', side_effect=fake_call),
+                  patch.object(runner, 'execute') as execute, patch('builtins.print')):
+                runner.interactive_console(args, config)
+            execute.assert_not_called()
+            self.assertEqual([item[0] for item in seen], ['coordinator', 'coordinator'])
+            self.assertEqual(seen[0][2], {})
+            self.assertEqual(seen[1][2]['coordinator']['id'], 'chat-session')
+            self.assertTrue(all(item[3] == 'chat' for item in seen))
+            self.assertIn('User: Follow up', seen[1][1])
+            self.assertEqual(list(tasks.iterdir()), [])
+
+    def test_chat_prompts_label_user_turns(self):
+        import io
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            config = {'task_dir': str(tasks), 'orch_history_dir': str(root / 'history'), 'project_dir': str(root),
+                      'roles': {r: {'model': 'test', 'reasoning_effort': 'medium'} for r in (*runner.ROLES, 'coordinator')}}
+            commands = io.StringIO('/chat @coordinator\nHello\n/endchat\n/quit\n')
+            output = io.StringIO()
+            with (patch.object(runner.sys, 'stdin', commands), patch.object(runner.sys, 'stdout', output),
+                  patch.object(runner, 'executable_command', return_value=['codex']), patch.object(runner, 'call')):
+                runner.interactive_console(SimpleNamespace(codex='codex'), config)
+            self.assertGreaterEqual(output.getvalue().count('You\n---'), 1)
+
+    def test_chat_uses_workflow_registry_and_isolated_does_not(self):
+        import io
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            history = root / 'history'
+            base = history / runner.directory_hash(tasks)
+            config = {'task_dir': str(tasks), 'orch_history_dir': str(history), 'project_dir': str(root),
+                      'task_group_sessions': [], 'roles': {r: {'model': 'test', 'reasoning_effort': 'medium'}
+                                                          for r in (*runner.ROLES, 'coordinator')}}
+            runner.save(base / 'coordinator-session.json', {'roles': {'coordinator': {'id': 'existing', 'tasks': 0}}})
+            seen = []
+            def fake_call(command, role, prompt, settings, registry, registry_path, history_dir, phase, kind):
+                seen.append((role, registry_path, dict(registry['roles'])))
+                registry['roles'].setdefault(role, {'id': 'created', 'tasks': 0})
+                runner.save(registry_path, registry)
+                return 'response'
+            commands = io.StringIO('/chat @coordinator\nHello\n/endchat\n/chat @reviewer\nHello\n/endchat\n/chat @coordinator isolated\nHello\n/endchat\n/quit\n')
+            with (patch.object(runner.sys, 'stdin', commands),
+                  patch.object(runner, 'executable_command', return_value=['codex']),
+                  patch.object(runner, 'call', side_effect=fake_call),
+                  patch.object(runner, 'execute') as execute, patch('builtins.print')):
+                runner.interactive_console(SimpleNamespace(codex='codex'), config)
+            execute.assert_not_called()
+            self.assertEqual(seen[0][2]['coordinator']['id'], 'existing')
+            self.assertEqual(seen[1][1], base / 'sessions.json')
+            registry = json.loads((base / 'sessions.json').read_text())
+            self.assertEqual(registry['roles']['working_reviewer']['id'], 'created')
+            self.assertNotEqual(seen[2][1], base / 'coordinator-session.json')
+            self.assertEqual(seen[2][2], {})
+            self.assertEqual(json.loads((base / 'coordinator-session.json').read_text())['roles']['coordinator']['id'], 'existing')
+
+    def test_group_chat_selects_same_registry_as_workflow(self):
+        import io
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '027-example.md'
+            task.write_text('# Example', encoding='utf-8')
+            config = {'task_dir': str(tasks), 'orch_history_dir': str(root / 'history'), 'project_dir': str(root),
+                      'task_group_sessions': [['027']], 'roles': {r: {'model': 'test', 'reasoning_effort': 'medium'}
+                                                                  for r in (*runner.ROLES, 'coordinator')}}
+            paths = []
+            def fake_call(command, role, prompt, settings, registry, registry_path, history_dir, phase, kind):
+                paths.append(registry_path)
+                registry['roles'][role] = {'id': 'reviewer-session', 'tasks': 0}
+                runner.save(registry_path, registry)
+                return 'response'
+            commands = io.StringIO('/chat @reviewer #027\nHello\n/endchat\n/quit\n')
+            with (patch.object(runner.sys, 'stdin', commands),
+                  patch.object(runner, 'executable_command', return_value=['codex']),
+                  patch.object(runner, 'call', side_effect=fake_call), patch('builtins.print')):
+                runner.interactive_console(SimpleNamespace(codex='codex'), config)
+            expected, _ = runner.workflow_registry_path(root / 'history' / runner.directory_hash(tasks), task, config)
+            self.assertEqual(paths, [expected])
+            self.assertEqual(json.loads(expected.read_text())['roles']['working_reviewer']['id'], 'reviewer-session')
+
     def test_roleless_resume_delivers_idle_guidance_and_continues_queue(self):
         import io
         from types import SimpleNamespace

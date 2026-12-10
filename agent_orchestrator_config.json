@@ -23,5 +23,6 @@
   "max_reviewer_loops": 2,
   "tasks_per_session": 5,
   "tool_commands": {},
-  "task_group_sessions": []
+  "task_group_sessions": [],
+  "independent_reviewer_sandbox": "workspace-write"
 }

@@ -1,4 +1,5 @@
 """Focused recovery and completion checks, without model calls."""
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
@@ -14,9 +15,144 @@ import agent_orchestrator as runner
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_independent_reviewer_sandbox_global_and_project_precedence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            global_config = root / 'agent_orchestrator_global_config.json'
+            project_config = root / 'project.json'
+            template = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orchestrator_config.json')
+            template.pop('independent_reviewer_sandbox', None)
+            project_config.write_text(json.dumps(template), encoding='utf-8')
+            with patch.object(runner, 'ROOT', root):
+                self.assertEqual(runner.reviewer_sandbox(runner.configuration(project_config)), 'workspace-write')
+                global_config.write_text(json.dumps({'independent_reviewer_sandbox': 'read-only'}), encoding='utf-8')
+                self.assertEqual(runner.reviewer_sandbox(runner.configuration(project_config)), 'read-only')
+                template['independent_reviewer_sandbox'] = 'workspace-write'
+                project_config.write_text(json.dumps(template), encoding='utf-8')
+                self.assertEqual(runner.reviewer_sandbox(runner.configuration(project_config)), 'workspace-write')
+                template['independent_reviewer_sandbox'] = 'invalid'
+                project_config.write_text(json.dumps(template), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'independent_reviewer_sandbox'):
+                    runner.configuration(project_config)
+
+    def test_independent_reviewer_sandbox_applies_to_new_and_resumed_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            process = MagicMock()
+            process.stdout = StringIO()
+            process.wait.return_value = process.poll.return_value = 1
+            process.pid = 123
+            for mode in ('read-only', 'workspace-write'):
+                for resumed in (False, True):
+                    with self.subTest(mode=mode, resumed=resumed):
+                        process.stdout = StringIO()
+                        settings = {'model': 'test', 'reasoning_effort': 'medium',
+                                    'project_dir': str(root), 'independent_reviewer_sandbox': mode}
+                        registry = {'roles': {'independent_reviewer': {'id': 'session'}} if resumed else {}}
+                        with patch.object(runner.subprocess, 'Popen', return_value=process) as launch:
+                            with self.assertRaises(runner.CallFailed):
+                                runner.call(['codex'], 'independent_reviewer', 'Review', settings,
+                                            registry, root / 'registry.json', root / (mode + str(resumed)), 'independent_review')
+                        argv = launch.call_args.args[0]
+                        if resumed:
+                            self.assertIn('sandbox_mode=' + json.dumps(mode), argv)
+                        else:
+                            self.assertEqual(argv[argv.index('--sandbox') + 1], mode)
+
+    def test_coordinator_sandbox_writable_for_new_and_resumed_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            process = MagicMock()
+            process.wait.return_value = process.poll.return_value = 1
+            process.pid = 123
+            for resumed in (False, True):
+                with self.subTest(resumed=resumed):
+                    process.stdout = StringIO()
+                    settings = {'model': 'test', 'reasoning_effort': 'medium',
+                                'project_dir': str(root), 'task_dir': str(root / 'tasks'),
+                                'orch_history_dir': str(root / 'history')}
+                    registry = {'roles': {'coordinator': {'id': 'session'}} if resumed else {}}
+                    with patch.object(runner.subprocess, 'Popen', return_value=process) as launch:
+                        with self.assertRaises(runner.CallFailed):
+                            runner.call(['codex'], 'coordinator', 'test', settings, registry,
+                                        root / 'registry.json', root / ('call' + str(resumed)), 'coordinator')
+                    argv = launch.call_args.args[0]
+                    if resumed:
+                        self.assertIn('sandbox_mode="workspace-write"', argv)
+                    else:
+                        self.assertEqual(argv[argv.index('--sandbox') + 1], 'workspace-write')
+                    expected_roots = [str((root / 'tasks').resolve()), str((root / 'history').resolve())]
+                    self.assertIn('sandbox_workspace_write.writable_roots=' + json.dumps(expected_roots), argv)
+
+    def test_chat_call_displays_role_heading(self):
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            process = MagicMock()
+            process.stdout = StringIO()
+            process.wait.return_value = process.poll.return_value = 1
+            process.pid = 123
+            output = io.StringIO()
+            settings = {'model': 'test', 'reasoning_effort': 'medium', 'project_dir': str(root)}
+            with (patch.object(runner.subprocess, 'Popen', return_value=process),
+                  patch.object(runner.sys, 'stdout', output), self.assertRaises(runner.CallFailed)):
+                runner.call(['codex'], 'coordinator', 'hello', settings, {'roles': {}},
+                            root / 'registry.json', root / 'history', 'chat', 'chat')
+            self.assertIn('Coordinator\n-----------', output.getvalue())
+            self.assertNotIn('Starting agent call', output.getvalue())
+
+    def test_agent_message_events_are_forwarded_as_they_arrive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            process = MagicMock()
+            process.stdout = StringIO(''.join([json.dumps({'type': 'thread.started', 'thread_id': 'session'}) + '\n',
+                                   json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'First'}}) + '\n',
+                                   json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Second'}}) + '\n']))
+            process.wait.return_value = process.poll.return_value = 0
+            process.pid = 123
+            seen = []
+            settings = {'model': 'test', 'reasoning_effort': 'medium', 'project_dir': str(root)}
+            with patch.object(runner.subprocess, 'Popen', return_value=process), patch('builtins.print'):
+                runner.call(['codex'], 'worker', 'hello', settings, {'roles': {}}, root / 'registry.json',
+                            root / 'history', 'implement', on_message=seen.append)
+            self.assertEqual(seen, ['First', 'Second'])
+
     def test_directory_hash_normalizes_path_separators(self):
         self.assertEqual(runner.directory_hash(r'C:\projects\tasks'),
                          runner.directory_hash('C:/projects/tasks'))
+
+    def test_portable_platform_commands_and_config_are_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'tasks').mkdir()
+            path = root / 'agent_orchestrator_config.json'
+            template = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orchestrator_config.json')
+            template.update(portable_config=True, project_dir=str(root), task_dir='tasks',
+                            orch_history_dir='history', tool_commands={'git': ['git']},
+                            tool_commands_by_platform={'windows': {'python': ['./.venv/Scripts/python.exe', '-B']},
+                                                       'wsl': {'python': ['./.venv-linux/bin/python', '-B']}})
+            runner.save(path, template)
+            original = path.read_bytes()
+            for platform, expected in (('windows', './.venv/Scripts/python.exe'), ('wsl', './.venv-linux/bin/python')):
+                args = SimpleNamespace(config=str(path), project_dir=None, task_dir=None, orch_history_dir=None,
+                                       completed_file=None, max_tasks=None, status=True, resume_task=None)
+                with self.subTest(platform=platform), patch.object(runner, 'host_platform', return_value=platform):
+                    config = runner.resolve_config(args)
+                    self.assertEqual(config['tool_commands']['python'][0], expected)
+                    self.assertEqual(config['tool_commands']['git'], ['git'])
+                    args.resolved_config = config
+                    with patch('builtins.print'):
+                        runner.execute(args)
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_rejects_invalid_platform_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            config = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orchestrator_config.json')
+            config['tool_commands_by_platform'] = {'windows': {'python': []}}
+            runner.save(path, config)
+            with self.assertRaisesRegex(ValueError, 'tool_commands_by_platform'):
+                runner.configuration(path)
 
     def test_default_completion_path_is_saved_and_reused(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -68,7 +204,7 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
             process = MagicMock()
-            process.stdout = iter([])
+            process.stdout = StringIO()
             process.wait.return_value = 0
             process.poll.return_value = 0
             process.pid = 123
@@ -81,7 +217,6 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
             process = MagicMock()
-            process.stdout = iter([])
             process.wait.return_value = process.poll.return_value = 0
             process.pid = 123
             commands = {'python': ['./.venv-linux/bin/python', '-B'], 'java': ['/opt/jdk/bin/java']}
@@ -89,6 +224,7 @@ class WorkflowTests(unittest.TestCase):
                         'tool_commands': commands}
             for role in (*runner.ROLES, 'coordinator'):
                 with self.subTest(role=role), patch.object(runner.subprocess, 'Popen', return_value=process):
+                    process.stdout = StringIO()
                     history = project / role
                     runner.call(['codex'], role, 'Run checks', settings, {'roles': {role: {'id': 'session'}}},
                                 project / 'sessions.json', history, 'phase', 'format_retry')
@@ -153,6 +289,82 @@ class WorkflowTests(unittest.TestCase):
             with patch.object(runner, 'call', side_effect=call):
                 self.assertEqual(runner.invoke([], 'coordinator', 'prompt', config, registry, history / 'sessions.json', history, 'coordinator'), ('STOP', 'verified'))
             self.assertEqual(registry['replacements'][0]['old_session_id'], 'old')
+
+    def test_workflow_reloads_project_prompts_for_the_next_phase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '001-check.md'
+            task.write_text('# Check', encoding='utf-8')
+            config = runner.configuration(runner.ROOT / 'agent_orchestrator_config.json')
+            config.update(auto_commit=False, project_dir=str(root), agent_prompts_file='agent_prompts.json')
+            prompts = root / 'agent_prompts.json'
+            runner.save(prompts, {'phases': {'implement': 'Worker override'}})
+            calls = []
+
+            def invoke(command, role, prompt, *args, **kwargs):
+                calls.append((role, prompt))
+                if role == 'worker':
+                    runner.save(prompts, {'phases': {'working_review': 'Reviewer override'}})
+                return 'PASS', 'Verified'
+
+            args = SimpleNamespace(codex='codex', resume_task=None)
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                runner.execute_task(args, config, task, root / 'history')
+            self.assertIn('Worker override', calls[0][1])
+            self.assertIn('Reviewer override', calls[1][1])
+            self.assertIn('Start your final response with exactly PASS', calls[1][1])
+    def test_independent_verification_gates_in_either_order(self):
+        for first in ('review_only', 'tests_only'):
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                tasks = root / 'tasks'
+                tasks.mkdir()
+                for name in ('001-first.md', '002-second.md'):
+                    (tasks / name).write_text('# Work', encoding='utf-8')
+                history = root / 'history'
+                config = runner.configuration(runner.ROOT / 'agent_orchestrator_config.json')
+                config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(history),
+                              schedule='dependencies', workflow_mode='implement_only')
+                base, entries = runner.inventory(tasks, history)
+                entries[1]['depends'] = ['001']
+                runner.save_inventory(base, tasks, entries)
+                calls = []
+                def invoke(command, role, prompt, *args, **kwargs):
+                    calls.append((role, prompt))
+                    return 'PASS', 'Work for the current phase completed.'
+                settings = SimpleNamespace(resolved_config=config, codex='codex',
+                                           max_tasks=None, resume_task=None, status=False)
+                with (patch.object(runner, 'executable_command', return_value=[]),
+                      patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                    runner.execute(settings)
+                    after_implementation = runner.inventory(tasks, history)[1]
+                    self.assertEqual([role for role, prompt in calls], ['worker', 'worker'])
+                    self.assertTrue(all(entry['review_pending'] and entry['tests_pending']
+                                        for entry in after_implementation))
+                    self.assertFalse((tasks / '_completed.md').exists())
+
+                    calls.clear()
+                    config['workflow_mode'] = first
+                    runner.execute(settings)
+                    after_first_gate = runner.inventory(tasks, history)[1]
+                    outstanding = ('tests_pending' if first == 'review_only' else 'review_pending')
+                    self.assertTrue(all(entry[outstanding] for entry in after_first_gate))
+                    self.assertTrue(all(not entry['review_pending' if first == 'review_only' else 'tests_pending']
+                                        for entry in after_first_gate))
+                    self.assertTrue(calls)
+                    self.assertTrue(all('Do not run tests' in prompt if first == 'review_only'
+                                        else 'Workflow mode: Tests only.' in prompt for _, prompt in calls))
+                    self.assertFalse((tasks / '_completed.md').exists())
+
+                    config['workflow_mode'] = 'tests_only' if first == 'review_only' else 'review_only'
+                    runner.execute(settings)
+                    self.assertEqual([entry['status'] for entry in runner.inventory(tasks, history)[1]],
+                                     ['finished', 'finished'])
+                    self.assertCountEqual((tasks / '_completed.md').read_text(encoding='utf-8').splitlines(),
+                                          ['001-first.md', '002-second.md'])
 
     def test_completion_commits_once(self):
         with tempfile.TemporaryDirectory() as directory:
