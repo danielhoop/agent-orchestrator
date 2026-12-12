@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import threading
 import unittest
 from pathlib import Path
@@ -29,7 +30,24 @@ class BrowserLaunchTests(unittest.TestCase):
 
 
 class ChatServiceTests(unittest.TestCase):
-    def test_persistence_and_single_active_response(self):
+    def test_role_pause_replacement_and_independent_reviewer_setting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {'task_dir': str(root / 'tasks'), 'orch_history_dir': str(root / 'history'),
+                      'project_dir': str(root), 'independent_reviewer_enabled': False}
+            service = web.ChatService(SimpleNamespace(), config)
+            self.assertFalse(service.state()['independent_reviewer_enabled'])
+            with self.assertRaises(ValueError):
+                service.workflow_role('independent_reviewer')
+            service.control.pause_after_role(service.workflow_role('coordinator'))
+            service.control.pause_after_role(service.workflow_role('working_reviewer'))
+            self.assertEqual(service.state()['pause_after_role'], 'working_reviewer')
+            self.assertEqual(runner.ConsoleControl(service.control.path).data['pause_after_role'], 'working_reviewer')
+            config['independent_reviewer_enabled'] = True
+            self.assertEqual(service.workflow_role('independent_reviewer'), 'independent_reviewer')
+            self.assertTrue(service.state()['independent_reviewer_enabled'])
+
+    def test_persistence_and_queued_responses(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = {'task_dir': str(root / 'tasks'), 'orch_history_dir': str(root / 'history'), 'project_dir': str(root)}
@@ -42,15 +60,87 @@ class ChatServiceTests(unittest.TestCase):
             service.submit('first\nsecond')
             self.assertTrue(started.wait(5))
             self.assertTrue(service.state()['busy'])
-            with self.assertRaises(RuntimeError):
-                service.submit('second request')
+            service.submit('second request')
+            self.assertTrue(service.state()['messages'][-1]['queued'])
             release.set()
             service.wait()
             self.assertEqual(service.state()['messages'], [
                 {'role': 'user', 'text': 'first\nsecond'},
-                {'role': 'communicator', 'text': 'Answer: first\nsecond'}])
+                {'role': 'user', 'text': 'second request'},
+                {'role': 'communicator', 'text': 'Answer: first\nsecond'},
+                {'role': 'communicator', 'text': 'Answer: second request'}])
             self.assertEqual(web.ChatService(SimpleNamespace(), config).state()['messages'], service.state()['messages'])
-            self.assertTrue(service.history.is_relative_to(root / '.orchestrator-history'))
+            self.assertTrue(service.history.is_relative_to(root / 'history'))
+
+    def test_stop_chat_and_deliver_queued_followup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = root / 'fake_codex.py'
+            fake.write_text("import json, pathlib, sys, time\n"
+                            "prompt = sys.stdin.read()\n"
+                            "print(json.dumps({'type':'thread.started','thread_id':'chat-session'}), flush=True)\n"
+                            "if 'User: follow-up' in prompt:\n"
+                            "    pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text('Follow-up answer', encoding='utf-8')\n"
+                            "else:\n"
+                            "    time.sleep(30)\n", encoding='utf-8')
+            config = {'task_dir': str(root / 'tasks'), 'orch_history_dir': str(root / 'history'),
+                      'project_dir': str(root), 'roles': {'coordinator': {'model': 'test', 'reasoning_effort': 'low'}}}
+            service = web.ChatService(SimpleNamespace(codex='codex'), config)
+            with patch.object(runner, 'executable_command', return_value=[sys.executable, str(fake)]):
+                service.submit('first')
+                deadline = time.monotonic() + 10
+                while not service.communicator_session.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(service.communicator_session.exists())
+                service.submit('follow-up')
+                self.assertTrue(service.state()['messages'][-1]['queued'])
+                service.stop_chat()
+                service.worker.join(10)
+                self.assertFalse(service.worker.is_alive())
+                self.assertFalse(service.state()['busy'])
+                self.assertIn('Chat response stopped.', [item['text'] for item in service.state()['messages']])
+                self.assertEqual(service.state()['messages'][-1]['text'], 'Follow-up answer')
+                attempts = sorted(service.call_history.glob('*-attempt.json'))
+                self.assertEqual([json.loads(p.read_text())['status'] for p in attempts], ['interrupted', 'completed'])
+
+    def test_stopped_chat_does_not_apply_staged_actions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {'task_dir': str(root / 'tasks'), 'orch_history_dir': str(root / 'history'), 'project_dir': str(root)}
+            entered, release = threading.Event(), threading.Event()
+            def invoke(_):
+                entered.set()
+                release.wait(5)
+                return 'Stale answer', {'handoff': {'role': 'worker', 'text': 'old', 'resume': True}}
+            service = web.ChatService(SimpleNamespace(), config, invoke)
+            with patch.object(service, '_forward_handoff') as handoff:
+                service.submit('First')
+                self.assertTrue(entered.wait(5))
+                service.stop_chat()
+                release.set()
+                service.wait()
+                handoff.assert_not_called()
+                self.assertNotIn('Stale answer', [m['text'] for m in service.state()['messages']])
+                self.assertIn('Chat response stopped.', [m['text'] for m in service.state()['messages']])
+
+    def test_queued_chat_survives_restart_and_waits_for_old_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {'task_dir': str(root / 'tasks'), 'orch_history_dir': str(root / 'history'), 'project_dir': str(root)}
+            original = web.ChatService(SimpleNamespace(), config)
+            runner.save(original.history, [{'role': 'user', 'text': 'first'},
+                                           {'role': 'user', 'text': 'follow-up', 'queued': True}])
+            attempt = original.call_history / '0001-attempt.json'
+            runner.save(attempt, {'status': 'started', 'pid': os.getpid()})
+            restored = web.ChatService(SimpleNamespace(), config, lambda text: 'Answer: ' + text)
+            self.assertEqual(restored.state()['queued_messages'], 1)
+            with self.assertRaisesRegex(RuntimeError, 'may still be running'):
+                restored.resume_queued_chat()
+            runner.save(attempt, {'status': 'interrupted'})
+            restored.resume_queued_chat()
+            restored.wait()
+            self.assertEqual(restored.state()['queued_messages'], 0)
+            self.assertEqual(restored.state()['messages'][-1]['text'], 'Answer: follow-up')
 
     def test_intermediate_messages_are_visible_then_persisted_without_duplicates(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -167,7 +257,33 @@ class ChatServiceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 service.command('/quit')
 
-    def test_recentlimit_uses_latest_agent_activity_and_keeps_reset_safeguards(self):
+    def test_catchup_captures_only_implemented_tasks_through_boundary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            for number in ('001', '002', '003', '004'):
+                (tasks / f'{number}-work.md').write_text('# Work', encoding='utf-8')
+            config = {'task_dir': str(tasks), 'orch_history_dir': str(root / 'history'),
+                      'project_dir': str(root), 'workflow_mode': 'tests_only'}
+            service = web.ChatService(SimpleNamespace(max_tasks=None), config)
+            for number in ('001', '002', '003'):
+                runner.save(service.session.parent / f'{number}-work' / 'state.json',
+                            {'phase': 'deferred', 'implementation_complete': True,
+                             'review_complete': False, 'tests_complete': False})
+            visited = []
+            def execute(args):
+                visited.append((args.resume_task, args.resolved_config['workflow_mode']))
+                if len(visited) == 1:
+                    config['workflow_mode'] = 'review_only'
+            with patch.object(runner, 'execute', side_effect=execute), patch('builtins.print'):
+                service.command('/catchup #002')
+                service.wait()
+            self.assertEqual(visited, [('001', 'tests_only'), ('002', 'tests_only')])
+            self.assertTrue(any('Catchup finished checking 2' in item['text']
+                                for item in service.state()['messages']))
+
+    def test_resetlimit_uses_latest_agent_activity_and_keeps_reset_safeguards(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             tasks = root / 'tasks'
@@ -190,13 +306,13 @@ class ChatServiceTests(unittest.TestCase):
                 for alias in ('latest', 'recent'):
                     with self.subTest(alias=alias):
                         runner.save(latest, state)
-                        service.command(f'/recentlimit {alias}')
+                        service.command(f'/resetlimit {alias.upper()}')
                         expected = dict(state, worker_loops=0, reviewer_loops=0, coordinator_interventions=0)
                         self.assertEqual(json.loads(latest.read_bytes()), expected)
                         self.assertEqual(json.loads(earlier.read_bytes()), state)
                         self.assertIn('limits reset for task 001', service.state()['messages'][-1]['text'])
                 runner.save(latest, dict(state, phase='done'))
-                service.command('/recentlimit latest')
+                service.command('/resetlimit latest')
                 self.assertEqual(json.loads(earlier.read_bytes()), state)
                 self.assertIn('Task 001 is the most recently worked-on task and is finished',
                               service.state()['messages'][-1]['text'])
@@ -261,7 +377,7 @@ class ChatServiceTests(unittest.TestCase):
             tasks = root / 'tasks'
             tasks.mkdir()
             config = {'task_dir': str(tasks), 'orch_history_dir': str(root / 'history'),
-                      'project_dir': str(root), 'agent_prompts_file': 'agent_prompts.json',
+                      'project_dir': str(root), 'orchestrator_root': str(root), 'agent_prompts_file': 'agent_prompts.json',
                       'roles': {'coordinator': {'model': 'test', 'reasoning_effort': 'low'}}}
             prompts = root / 'agent_prompts.json'
             runner.save(prompts, {'chat': {'communicator': 'Original guidance'}})
@@ -279,6 +395,51 @@ class ChatServiceTests(unittest.TestCase):
             self.assertIn('workflow_guide.forward_handoff', call.call_args.args[2])
             self.assertEqual(json.loads(service.session.read_bytes())['roles']['coordinator']['id'], 'workflow')
             self.assertEqual(json.loads(shared.read_text())['roles']['worker']['id'], 'worker-session')
+
+    def test_force_reset_abandons_interrupted_attempt_and_preserves_delivery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '012-work.md'
+            task.write_text('# Work', encoding='utf-8')
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(root / 'history'))
+            service = web.ChatService(SimpleNamespace(codex='codex'), config)
+            base = service.session.parent
+            registry = base / 'sessions.json'
+            runner.save(registry, {'roles': {'independent_reviewer': {'id': 'old', 'tasks': 0}}})
+            history = base / task.stem
+            state_path = history / 'state.json'
+            state = {'phase': 'independent_review', 'in_progress': True, 'attempt_after': 1,
+                     'feedback': 'Existing findings', 'worker_loops': 0, 'reviewer_loops': 0,
+                     'delivery': {'ids': ['one'], 'messages': [{'id': 'one', 'text': 'Check this'}],
+                                  'attempt_after': 1}, 'config': config}
+            runner.save(state_path, state)
+            runner.save(history / '0002-attempt.json', {'phase': 'independent_review',
+                        'role': 'independent_reviewer', 'status': 'started', 'pid': 999999})
+            with patch.object(runner, 'process_alive', return_value=True):
+                with self.assertRaisesRegex(RuntimeError, 'running agent process'):
+                    service.reset_roles(['independent_reviewer'], force=True)
+            self.assertEqual(json.loads(state_path.read_bytes()), state)
+            with patch.object(runner, 'process_alive', return_value=False):
+                result = service.reset_roles(['independent_reviewer'], force=True)
+            self.assertEqual(result['roles'], ['independent_reviewer'])
+            updated = json.loads(state_path.read_bytes())
+            self.assertFalse(updated['in_progress'])
+            self.assertEqual(updated['feedback'], 'Existing findings')
+            self.assertEqual(updated['delivery']['messages'][0]['text'], 'Check this')
+            self.assertEqual(updated['delivery']['attempt_after'], 2)
+            self.assertEqual(updated['abandoned_calls'][0]['last_attempt'], 2)
+            self.assertEqual(json.loads(registry.read_bytes())['roles'], {})
+            self.assertTrue((history / '0002-attempt.json').exists())
+            args = SimpleNamespace(codex='codex', resume_task='012')
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', return_value=('PASS', 'Verified')) as invoke,
+                  patch('builtins.print')):
+                runner.execute_task(args, config, task, root / 'history')
+            self.assertIn('Check this', invoke.call_args.args[2])
+            self.assertEqual(json.loads(state_path.read_bytes())['phase'], 'done')
 
     def test_cannot_reset_session_needed_for_recovery(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -308,7 +469,7 @@ class ChatServiceTests(unittest.TestCase):
             updates = {'phases': {'worker_fix': 'Run focused regression tests.'},
                        'chat': {'coordinator': 'Keep replies concise.'}}
             saved = service.save_agent_prompts(updates, initial['version'])
-            path = root / 'agent_prompts.json'
+            path = root / '.agent_orch' / 'agent_orch_prompts.json'
             self.assertEqual(json.loads(path.read_bytes()), updates)
             self.assertEqual(saved['prompts'], runner.load_agent_prompts(config))
             with self.assertRaisesRegex(RuntimeError, 'changed on disk'):
@@ -366,7 +527,7 @@ class ProjectSettingsTests(unittest.TestCase):
         root = Path(project.name)
         tasks = root / 'tasks'
         tasks.mkdir()
-        self.path = root / 'agent_orchestrator_config.json'
+        self.path = root / 'agent_orch_config.json'
         self.raw = runner.configuration(runner.ROOT / self.path.name)
         self.raw.update(portable_config=True, project_dir='.', task_dir='tasks')
         runner.save(self.path, self.raw)
@@ -410,12 +571,29 @@ class ProjectSettingsTests(unittest.TestCase):
     def test_workflow_mode_defaults_and_keeps_portable_config(self):
         settings = self.service.workflow_mode()
         self.assertEqual(settings['mode'], 'rigorous')
-        saved = self.service.save_workflow_mode('review_only', settings['version'])
+        self.assertTrue(settings['independent_reviewer_enabled'])
+        saved = self.service.save_workflow_mode('review_only', settings['version'], False)
         self.assertEqual(saved['mode'], 'review_only')
+        self.assertFalse(saved['independent_reviewer_enabled'])
         self.assertEqual(self.service.config['workflow_mode'], 'review_only')
-        self.assertEqual(json.loads(self.path.read_bytes())['project_dir'], '.')
+        self.assertFalse(self.service.config['independent_reviewer_enabled'])
+        config = json.loads(self.path.read_bytes())
+        self.assertEqual(config['project_dir'], '.')
+        self.assertIs(config['independent_reviewer_enabled'], False)
+        reread = self.service.save_workflow_mode('tests_only', saved['version'])
+        self.assertFalse(reread['independent_reviewer_enabled'])
         with self.assertRaisesRegex(RuntimeError, 'changed on disk'):
             self.service.save_workflow_mode('tests_only', settings['version'])
+
+    def test_auto_decide_setting_is_persisted_and_live(self):
+        settings = self.service.workflow_mode()
+        self.assertFalse(settings['auto_decide'])
+        saved = self.service.save_workflow_mode(settings['mode'], settings['version'], auto_decide=True)
+        self.assertTrue(saved['auto_decide'])
+        self.assertTrue(self.service.config['auto_decide'])
+        self.assertTrue(json.loads(self.path.read_bytes())['auto_decide'])
+        self.assertEqual(self.service.agent_intelligence()['roles']['decision_maker'],
+                         self.service.agent_intelligence()['roles']['coordinator'])
 
     def test_ephemeral_validation_checks_cli_and_effective_reasoning(self):
         def run(argv, cwd, **kwargs):
@@ -497,7 +675,7 @@ class CommunicatorToolsTests(unittest.TestCase):
         self.root = Path(directory.name)
         tasks = self.root / 'tasks'
         tasks.mkdir()
-        self.config = runner.configuration(runner.ROOT / 'agent_orchestrator_config.json')
+        self.config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
         self.config.update(project_dir=str(self.root), task_dir=str(tasks),
                            orch_history_dir=str(self.root / 'history'), completed_file=str(tasks / '_completed.md'),
                            schedule='fixed', auto_commit=False)
@@ -564,7 +742,7 @@ import subprocess
 import sys
 
 args = sys.argv[1:]
-assert args[args.index('--sandbox') + 1] == 'read-only'
+assert args[args.index('--sandbox') + 1] == 'workspace-write'
 sys.stdin.read()
 def setting(key):
     return json.loads(next(a.partition('=')[2] for a in args if a.startswith(key + '=')))
@@ -613,6 +791,7 @@ Path(args[args.index('--output-last-message') + 1]).write_text(answer, encoding=
         self.assertEqual(len(queue), 1)
         self.assertEqual((queue[0]['task'], queue[0]['role'], queue[0]['status']), ('5', 'worker', 'delivered'))
         self.assertIn('Apply the agreed handoff.', prompts[0][1])
+        self.assertTrue(any(m.get('channel') == 'workflow' and m['text'] == 'To worker: Apply the agreed handoff.' for m in self.service.state()['messages']))
         self.assertEqual(prompts[0][0], 'worker')
         self.assertTrue(any(m['role'] == 'system' and 'Starting worker for task 005' in m['text']
                             for m in self.service.state()['messages']))
@@ -621,6 +800,50 @@ Path(args[args.index('--output-last-message') + 1]).write_text(answer, encoding=
 
 
 class ChatHTTPTests(unittest.TestCase):
+    def test_web_deletes_only_queued_guidance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {'task_dir': str(root / 'tasks'), 'orch_history_dir': str(root / 'history'), 'project_dir': str(root)}
+            service = web.ChatService(SimpleNamespace(), config)
+            message = service.control.queue_message('worker', 'Remove this guidance')
+            service.command('/delete ' + message['id'])
+            self.assertEqual(service.control.data['messages'][0]['status'], 'deleted')
+            self.assertEqual(service.control.data['audit'][0]['action'], 'delete')
+
+    def test_stop_chat_endpoint_checks_request_token(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {'task_dir': str(root / 'tasks'), 'orch_history_dir': str(root / 'history'), 'project_dir': str(root)}
+            entered, release = threading.Event(), threading.Event()
+            def invoke(_):
+                entered.set()
+                release.wait(5)
+                return 'response'
+            service = web.ChatService(SimpleNamespace(), config, invoke)
+            server = web.LocalServer(('127.0.0.1', 0), service)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            url = 'http://' + server.host
+            try:
+                service.submit('Hello')
+                self.assertTrue(entered.wait(5))
+                with self.assertRaises(HTTPError) as rejected:
+                    urlopen(Request(url + '/api/stop-chat', data=b'{}', headers={'Origin': url}))
+                self.assertEqual(rejected.exception.code, 403)
+                rejected.exception.close()
+                request = Request(url + '/api/stop-chat', data=b'{}', headers={'Origin': url, 'X-Chat-Token': server.token})
+                with urlopen(request) as response:
+                    self.assertEqual(response.status, 202)
+                release.set()
+                service.worker.join(5)
+                self.assertIn('Chat response stopped.', [m['text'] for m in service.state()['messages']])
+            finally:
+                release.set()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                service.wait()
+
     def test_chat_http_roundtrip_and_request_protection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -632,7 +855,7 @@ class ChatHTTPTests(unittest.TestCase):
             try:
                 with urlopen(url + '/') as response:
                     page = response.read()
-                    self.assertIn(b'Orchestrator chat', page)
+                    self.assertIn(b'Agent orchestrator', page)
                     self.assertIn(b'Write a message to Communicator', page)
                     self.assertIn(b'value="chat.communicator"', page)
                     self.assertIn(b'value="communicator"', page)

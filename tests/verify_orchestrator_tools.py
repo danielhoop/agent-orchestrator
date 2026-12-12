@@ -36,7 +36,7 @@ def main():
         tasks = root / 'tasks'
         tasks.mkdir()
         (tasks / '001-example.md').write_text('# Example\n', encoding='utf-8')
-        config = configuration(ROOT / 'agent_orchestrator_config.json')
+        config = configuration(ROOT / 'agent_orch_config.json')
         config.update(task_dir=str(tasks), orch_history_dir=str(root / 'history'), task_group_sessions=[])
         context = {'config': config, 'history': str(root), 'decision_path': str(root / 'decision.json')}
         args = {'request_id': 'verification', 'title': 'Prerequisite', 'instructions': 'Document the example.', 'before_task': '001'}

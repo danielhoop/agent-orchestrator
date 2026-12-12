@@ -1,0 +1,8 @@
+{
+  "task_dir": "../../../../AppData/Local/Packages/OpenAI.Codex_2p2nqsd0c76g0/AC/#!sandbox.{c8f861b5-76dc-4de5-b415-49409f17bd3a}/Temp/tmpt0k69ktn/tasks",
+  "orch_history_dir": "../../../../AppData/Local/Packages/OpenAI.Codex_2p2nqsd0c76g0/AC/#!sandbox.{c8f861b5-76dc-4de5-b415-49409f17bd3a}/Temp/tmpt0k69ktn/history",
+  "task_group_sessions": [],
+  "project_dir": ".",
+  "orchestrator_root": ".agent_orch",
+  "completed_file": "../../../../AppData/Local/Packages/OpenAI.Codex_2p2nqsd0c76g0/AC/#!sandbox.{c8f861b5-76dc-4de5-b415-49409f17bd3a}/Temp/tmpt0k69ktn/tasks/_completed.md"
+}

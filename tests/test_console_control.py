@@ -16,15 +16,27 @@ class EntryPointTests(unittest.TestCase):
             with patch('agent_chat_web.serve') as serve:
                 self.assertEqual(runner.main(['web', '--project', str(project), '--no-browser']), 0)
                 config = serve.call_args.args[1]
-                self.assertEqual(Path(config['task_dir']), project / 'tasks')
+                self.assertEqual(Path(config['task_dir']), project / '.agent_orch' / 'agent_orch_tasks')
                 self.assertEqual(config['schedule'], 'dependencies')
-                self.assertTrue((project / 'tasks').is_dir())
-                path = project / 'agent_orchestrator_config.json'
+                self.assertTrue((project / '.agent_orch' / 'agent_orch_tasks').is_dir())
+                path = project / '.agent_orch' / 'agent_orch_config.json'
                 original = path.read_bytes()
-                self.assertEqual(json.loads(original)['task_dir'], 'tasks')
+                self.assertTrue(json.loads(original)['portable_config'])
                 self.assertEqual(runner.main(['web', '--project', str(project), '--no-browser']), 0)
                 self.assertEqual(path.read_bytes(), original)
-                self.assertFalse((project / 'tasks' / '_completed.md').exists())
+                self.assertFalse((project / '.agent_orch' / 'agent_orch_tasks' / '_completed.md').exists())
+
+    def test_custom_orchestrator_root_uses_prefixed_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            with patch('agent_chat_web.serve') as serve:
+                self.assertEqual(runner.main(['web', '--project', str(project),
+                                              '--orchestrator-root', '.', '--no-browser']), 0)
+            config = serve.call_args.args[1]
+            self.assertEqual(Path(config['task_dir']), project / 'agent_orch_tasks')
+            self.assertEqual(Path(config['orch_history_dir']), project / '.agent_orch_history')
+            self.assertEqual(runner.agent_prompts_path(config), project / 'agent_orch_prompts.json')
+            self.assertTrue((project / 'agent_orch_config.json').is_file())
 
     def test_default_web_and_explicit_shell_entry_points(self):
         config = {'project_dir': 'project'}
@@ -233,6 +245,436 @@ class WorkflowConsoleTests(unittest.TestCase):
                 self.assertEqual([c[0] for c in calls], ['worker', 'worker', 'working_reviewer', 'independent_reviewer'])
                 self.assertIn('later', calls[2][1])
                 self.assertEqual([m['status'] for m in args._console_control.data['messages']], ['delivered', 'delivered'])
+
+    def test_stop_active_coordinator_preserves_recoverable_attempt(self):
+        from types import SimpleNamespace
+        import sys
+        import threading
+        import time
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = root / 'fake_codex.py'
+            fake.write_text("import json, sys, time\n"
+                            "sys.stdin.read()\n"
+                            "print(json.dumps({'type':'thread.started','thread_id':'coord-session'}), flush=True)\n"
+                            "time.sleep(30)\n", encoding='utf-8')
+            control = runner.ConsoleControl(root / 'console.json')
+            control.task, control.role = '001-work.md', 'coordinator'
+            settings = {'model': 'test', 'reasoning_effort': 'low', 'project_dir': str(root)}
+            registry = {'roles': {}}
+            failures = []
+            def work():
+                runner._workflow_events.control = control
+                try:
+                    runner.call([sys.executable, str(fake)], 'coordinator', 'Decide', settings, registry,
+                                root / 'registry.json', root / 'attempts', 'coordinator')
+                except Exception as exc:
+                    failures.append(exc)
+            thread = threading.Thread(target=work)
+            thread.start()
+            deadline = time.monotonic() + 10
+            while not control.coordinator_session_ready and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(control.coordinator_session_ready)
+            control.queue_message('coordinator', 'Additional guidance', '001')
+            control.stop_coordinator()
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(failures), 1)
+            self.assertIsInstance(failures[0], runner.CallInterrupted)
+            self.assertTrue(control.data['pause'])
+            self.assertEqual(control.data['messages'][0]['status'], 'queued')
+            attempt, previous, _ = runner.recover_attempt(root / 'attempts', 0, 'coordinator', 'coordinator', registry)
+            self.assertEqual(attempt['status'], 'interrupted')
+            self.assertIsNone(previous)
+
+    def test_pause_after_task_waits_for_mode_and_does_not_start_next(self):
+        from types import SimpleNamespace
+        for mode, expected_roles in [('rigorous', ['worker', 'working_reviewer', 'independent_reviewer']),
+                                     ('review_only', ['worker', 'working_reviewer', 'independent_reviewer']),
+                                     ('implement_only', ['worker'])]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                tasks = root / 'tasks'
+                tasks.mkdir()
+                for number in ('001', '002'):
+                    (tasks / f'{number}-work.md').write_text('# Work', encoding='utf-8')
+                history = root / 'history'
+                config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+                config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(history),
+                              auto_commit=False, workflow_mode=mode)
+                args = SimpleNamespace(resolved_config=config, codex='codex', resume_task=None,
+                                       max_tasks=None, status=False)
+                control = runner.create_console_control(args, config)
+                args._console_control = control
+                calls = []
+                requested = []
+                def invoke(command, role, prompt, *rest, **kwargs):
+                    calls.append((control.task, role, prompt))
+                    if not requested:
+                        requested.append(True)
+                        control.command('/pause after task')
+                        control.command('/message @reviewer Pending guidance')
+                    return 'PASS', 'Verified.'
+                with (patch.object(runner, 'executable_command', return_value=[]),
+                      patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                    with self.assertRaises(runner.PauseRequested):
+                        runner.execute(args)
+                    self.assertEqual([role for _, role, _ in calls], expected_roles)
+                    self.assertTrue(all(name == '001-work.md' for name, _, _ in calls))
+                    self.assertNotIn('pause_after_task', control.data)
+                    entries = runner.inventory(tasks, history)[1]
+                    self.assertEqual(entries[0]['status'], 'finished' if mode == 'rigorous' else
+                                     ('tests_pending' if mode == 'review_only' else 'review_pending'))
+                    self.assertEqual(entries[1]['status'], 'not_started')
+                    if mode != 'implement_only':
+                        self.assertIn('Pending guidance', calls[1][2])
+                    calls.clear()
+                    runner.execute(args)
+                    self.assertTrue(calls)
+                    self.assertEqual(calls[0][0], '002-work.md')
+
+    def test_pause_after_selected_role_overrides_previous_target_and_finishes_task(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            for number in ('001', '002'):
+                (tasks / f'{number}-work.md').write_text('# Work', encoding='utf-8')
+            history = root / 'history'
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(history),
+                          auto_commit=False, workflow_mode='rigorous')
+            args = SimpleNamespace(resolved_config=config, codex='codex', resume_task=None, max_tasks=None, status=False)
+            control = runner.create_console_control(args, config)
+            args._console_control = control
+            calls = []
+            def invoke(command, role, prompt, *rest, **kwargs):
+                calls.append(role)
+                if role == 'worker':
+                    control.pause_after_role('coordinator')
+                    control.pause_after_role('independent_reviewer')
+                return 'PASS', 'Verified.'
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                with self.assertRaises(runner.PauseRequested):
+                    runner.execute(args)
+            self.assertEqual(calls, ['worker', 'working_reviewer', 'independent_reviewer'])
+            self.assertNotIn('pause_after_role', control.data)
+            self.assertEqual([entry['status'] for entry in runner.inventory(tasks, history)[1]], ['finished', 'not_started'])
+
+    def test_stop_each_workflow_role_preserves_recoverable_attempt(self):
+        import sys
+        import threading
+        import time
+        for phase, role in [('implement', 'worker'), ('working_review', 'working_reviewer'),
+                            ('independent_review', 'independent_reviewer')]:
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fake = root / 'fake.py'
+                fake.write_text("import json, sys, time\nsys.stdin.read()\nprint(json.dumps({'type':'thread.started','thread_id':'session'}), flush=True)\ntime.sleep(30)\n", encoding='utf-8')
+                control = runner.ConsoleControl(root / 'console.json')
+                control.role = role
+                registry, failures = {'roles': {}}, []
+                def work():
+                    runner._workflow_events.control = control
+                    try:
+                        runner.call([sys.executable, str(fake)], role, 'Work', {'model':'test', 'reasoning_effort':'low', 'project_dir':str(root)}, registry, root / 'registry.json', root / 'attempts', phase)
+                    except Exception as exc:
+                        failures.append(exc)
+                thread = threading.Thread(target=work)
+                thread.start()
+                deadline = time.monotonic() + 10
+                while not control.coordinator_session_ready and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(control.coordinator_session_ready)
+                with self.assertRaises(RuntimeError):
+                    control.stop_role('coordinator')
+                control.stop_role(role)
+                thread.join(10)
+                self.assertFalse(thread.is_alive())
+                self.assertIsInstance(failures[0], runner.CallInterrupted)
+                attempt, _, _ = runner.recover_attempt(root / 'attempts', 0, phase, role, registry)
+                self.assertEqual(attempt['status'], 'interrupted')
+
+    def test_auto_decision_updates_task_and_returns_to_requesting_role(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '001-work.md'
+            task.write_text('# Work', encoding='utf-8')
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(root / 'history'),
+                          auto_commit=False, auto_decide=True, workflow_mode='rigorous')
+            args = SimpleNamespace(resolved_config=config, codex='codex', resume_task=None, max_tasks=1, status=False)
+            control = runner.create_console_control(args, config)
+            args._console_control = control
+            calls = []
+            def invoke(command, role, prompt, *rest, **kwargs):
+                calls.append((role, prompt))
+                if len(calls) == 1:
+                    return 'DECISION_REQUIRED', 'Which timeout?'
+                if role == 'decision_maker':
+                    self.assertIn('Which timeout?', prompt)
+                    task.write_text('# Work\nTimeout: 30 seconds', encoding='utf-8')
+                    return 'PASS', 'Use 30 seconds; updated the task.'
+                if role == 'coordinator':
+                    self.assertIn('Use 30 seconds', prompt)
+                    return 'CONTINUE_WORKER', 'No additional prerequisites.'
+                return 'PASS', 'Done.'
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                runner.execute(args)
+            self.assertEqual([role for role, _ in calls], ['worker', 'decision_maker', 'coordinator', 'worker', 'working_reviewer', 'independent_reviewer'])
+            self.assertIn('Use 30 seconds', calls[3][1])
+            self.assertIn('Timeout: 30 seconds', task.read_text(encoding='utf-8'))
+
+    def test_decision_maker_session_is_shared_within_each_task_only(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            for number in ('001', '002'):
+                (tasks / f'{number}-work.md').write_text('# Work', encoding='utf-8')
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(root / 'history'),
+                          auto_commit=False, auto_decide=True, workflow_mode='rigorous')
+            args = SimpleNamespace(resolved_config=config, codex='codex', resume_task=None, max_tasks=2, status=False)
+            control = runner.create_console_control(args, config)
+            args._console_control = control
+            workers, sessions = {}, {}
+            def invoke(command, role, prompt, config, registry, registry_path, history, phase, *rest, **kwargs):
+                name = history.name
+                if role == 'worker':
+                    workers[name] = workers.get(name, 0) + 1
+                    if workers[name] <= 2:
+                        return 'DECISION_REQUIRED', 'Choose a default.'
+                if role == 'decision_maker':
+                    previous = registry['roles'].get(role)
+                    sessions.setdefault(name, []).append((registry_path, previous))
+                    if previous is None:
+                        registry['roles'][role] = {'id': name, 'tasks': 0}
+                        runner.save(registry_path, registry)
+                    return 'PASS', 'Selected and recorded a default.'
+                if role == 'coordinator':
+                    return 'CONTINUE_WORKER', 'Plan applied.'
+                return 'PASS', 'Done.'
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                runner.execute(args)
+            self.assertEqual(set(sessions), {'001-work', '002-work'})
+            for name, entries in sessions.items():
+                self.assertIsNone(entries[0][1])
+                self.assertEqual(entries[1][1]['id'], name)
+                self.assertEqual(entries[0][0], entries[1][0])
+            self.assertNotEqual(sessions['001-work'][0][0], sessions['002-work'][0][0])
+
+    def test_automatic_decision_coordinator_adds_prerequisite_and_resumes_source(self):
+        from types import SimpleNamespace
+        from internal.orchestrator_tools import handle
+        for schedule in ('fixed', 'dependencies'):
+            with self.subTest(schedule=schedule), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                tasks = root / 'tasks'
+                tasks.mkdir()
+                (tasks / '001-work.md').write_text('# Work', encoding='utf-8')
+                config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+                config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(root / 'history'),
+                              auto_commit=False, auto_decide=True, workflow_mode='rigorous', schedule=schedule)
+                args = SimpleNamespace(resolved_config=config, codex='codex', resume_task=None, max_tasks=1, status=False)
+                control = runner.create_console_control(args, config)
+                args._console_control = control
+                calls = []
+                def invoke(command, role, prompt, config, registry, registry_path, history, phase, *rest, **kwargs):
+                    calls.append((history.name, role))
+                    if history.name == '001-work' and role == 'worker' and len(calls) == 1:
+                        return 'DECISION_REQUIRED', 'Need a prerequisite task.'
+                    if role == 'decision_maker':
+                        return 'PASS', 'Create a prerequisite and make task 001 depend on it.'
+                    if role == 'coordinator':
+                        context = {'config': config, 'history': str(history)}
+                        created = handle(context, 'insert_task', {'request_id':'pre-1', 'title':'Prerequisite',
+                                         'instructions':'Implement required preparation.', 'before_task':'001'})
+                        earlier = handle(context, 'insert_task', {'request_id':'pre-2', 'title':'Earlier prerequisite',
+                                         'instructions':'Implement initial preparation.', 'before_task':created['task']})
+                        handle(context, 'set_dependencies', {'task':created['task'], 'depends':[earlier['task']], 'reason':'Required first.'})
+                        handle(context, 'set_dependencies', {'task':'001', 'depends':[created['task']], 'reason':'Required first.'})
+                        return 'CONTINUE_WORKER', 'Prerequisite created.'
+                    return 'PASS', 'Done.'
+                with (patch.object(runner, 'executable_command', return_value=[]),
+                      patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                    runner.execute(args)
+                self.assertEqual(calls[:3], [('001-work', 'worker'), ('001-work', 'decision_maker'), ('001-work', 'coordinator')])
+                self.assertEqual(calls[3:6], [('003-earlier-prerequisite', 'worker'), ('003-earlier-prerequisite', 'working_reviewer'), ('003-earlier-prerequisite', 'independent_reviewer')])
+                self.assertEqual(calls[6:9], [('002-prerequisite', 'worker'), ('002-prerequisite', 'working_reviewer'), ('002-prerequisite', 'independent_reviewer')])
+                self.assertEqual(calls[9:], [('001-work', 'worker'), ('001-work', 'working_reviewer'), ('001-work', 'independent_reviewer')])
+                entries = runner.inventory(tasks, root / 'history')[1]
+                self.assertTrue(all(entry['status'] == 'finished' for entry in entries))
+
+    def test_automatic_prerequisite_recovers_after_pause(self):
+        from types import SimpleNamespace
+        from internal.orchestrator_tools import handle
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            (tasks / '001-work.md').write_text('# Work', encoding='utf-8')
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(root / 'history'),
+                          auto_commit=False, auto_decide=True, workflow_mode='rigorous', schedule='dependencies')
+            args = SimpleNamespace(resolved_config=config, codex='codex', resume_task=None, max_tasks=1, status=False)
+            control = runner.create_console_control(args, config)
+            args._console_control = control
+            calls = []
+            def invoke(command, role, prompt, config, registry, registry_path, history, phase, *rest, **kwargs):
+                calls.append((history.name, role))
+                if len(calls) == 1:
+                    return 'DECISION_REQUIRED', 'Need preparation.'
+                if role == 'decision_maker':
+                    return 'PASS', 'Create prerequisite.'
+                if role == 'coordinator':
+                    context = {'config': config, 'history': str(history)}
+                    created = handle(context, 'insert_task', {'request_id':'pre-1', 'title':'Prerequisite',
+                                     'instructions':'Preparation.', 'before_task':'001'})
+                    handle(context, 'set_dependencies', {'task':'001', 'depends':[created['task']], 'reason':'Required first.'})
+                    return 'CONTINUE_WORKER', 'Plan applied.'
+                if history.name == '002-prerequisite' and role == 'worker':
+                    control.command('/pause')
+                return 'PASS', 'Done.'
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                with self.assertRaises(runner.PauseRequested):
+                    runner.execute(args)
+                control.data['pause'] = False
+                args.resume_task = '002'
+                runner.execute(args)
+            self.assertEqual(calls.count(('002-prerequisite', 'worker')), 1)
+            self.assertEqual(calls[-3:], [('001-work', 'worker'), ('001-work', 'working_reviewer'), ('001-work', 'independent_reviewer')])
+            self.assertTrue(all(entry['status'] == 'finished' for entry in runner.inventory(tasks, root / 'history')[1]))
+
+    def test_auto_decide_recovers_stopped_coordinator_decision_checkpoint(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '001-work.md'
+            task.write_text('# Work', encoding='utf-8')
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(root / 'history'),
+                          auto_commit=False, auto_decide=False, workflow_mode='rigorous')
+            args = SimpleNamespace(resolved_config=config, codex='codex', resume_task=None, max_tasks=1, status=False)
+            control = runner.create_console_control(args, config)
+            args._console_control = control
+            calls = []
+            def invoke(command, role, prompt, *rest, **kwargs):
+                calls.append((role, prompt))
+                if len(calls) == 1:
+                    return 'DECISION_REQUIRED', 'Choose quota mechanism.'
+                if role == 'coordinator':
+                    return ('STOP', 'Waiting for user.') if not config['auto_decide'] else ('CONTINUE_WORKER', 'Plan applied.')
+                if role == 'decision_maker':
+                    return 'PASS', 'Use project quotas.'
+                return 'PASS', 'Done.'
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                with self.assertRaises(RuntimeError):
+                    runner.execute_task(args, config, task, root / 'history')
+                config['auto_decide'] = True
+                config['roles']['decision_maker'] = dict(config['roles']['coordinator'])
+                args.resume_task = '001'
+                runner.execute_task(args, config, task, root / 'history')
+            self.assertEqual([role for role, _ in calls], ['worker', 'coordinator', 'decision_maker', 'coordinator', 'worker', 'working_reviewer', 'independent_reviewer'])
+            self.assertIn('Choose quota mechanism', calls[2][1])
+
+    def test_decision_maker_non_intelligence_settings_are_checked_on_resume(self):
+        config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+        before = runner.execution_config_signature(config)
+        config['roles']['decision_maker'] = dict(config['roles']['coordinator'])
+        self.assertEqual(before, runner.execution_config_signature(config))
+        config['roles']['decision_maker']['extra_setting'] = 'changed'
+        self.assertNotEqual(before, runner.execution_config_signature(config))
+
+    def test_legacy_decision_checkpoint_reads_original_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = Path(directory)
+            runner.save(history / '0001-attempt.json', {'phase': 'reviewer_fix', 'status': 'completed',
+                        'response': 'DECISION_REQUIRED\nChoose a quota mechanism.'})
+            state = {'checkpoint_origin': 'reviewer_fix', 'feedback': 'Coordinator stopped.'}
+            self.assertEqual(runner.decision_checkpoint(history, state), 'Choose a quota mechanism.')
+
+    def test_pause_after_task_finishes_tests_only_mode(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '001-work.md'
+            task.write_text('# Work', encoding='utf-8')
+            history = root / 'history'
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(auto_commit=False, project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(history),
+                          workflow_mode='tests_only', independent_reviewer_enabled=False)
+            base = history / runner.directory_hash(tasks, history) / task.stem
+            runner.save(base / 'state.json', {'phase': 'deferred', 'config': dict(config), 'feedback': '',
+                        'worker_loops': 0, 'reviewer_loops': 0, 'implementation_complete': True,
+                        'review_complete': False, 'tests_complete': False})
+            args = SimpleNamespace(codex='codex', resume_task='001')
+            def invoke(command, role, prompt, *rest, **kwargs):
+                args._console_control.command('/pause after task')
+                return 'PASS', 'Tests passed.'
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', side_effect=invoke) as call, patch('builtins.print')):
+                with self.assertRaises(runner.PauseRequested):
+                    runner.execute_task(args, config, task, history)
+            self.assertEqual(call.call_args.args[1], 'working_reviewer')
+            state = json.loads((base / 'state.json').read_text())
+            self.assertTrue(state['tests_complete'])
+            self.assertFalse(state['review_complete'])
+            self.assertEqual(state['phase'], 'deferred')
+            self.assertNotIn('pause_after_task', args._console_control.data)
+
+    def test_pause_after_task_stays_pending_if_task_is_blocked(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '001-work.md'
+            task.write_text('# Work', encoding='utf-8')
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(auto_commit=False, project_dir=str(root))
+            args = SimpleNamespace(codex='codex', resume_task=None)
+            calls = []
+            def invoke(command, role, prompt, *rest, **kwargs):
+                calls.append(role)
+                if role == 'worker':
+                    args._console_control.command('/pause after task')
+                    return 'BLOCKED', 'Needs a decision.'
+                return 'STOP', 'Awaiting input.'
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                with self.assertRaisesRegex(RuntimeError, 'Workflow stopped'):
+                    runner.execute_task(args, config, task, root / 'history')
+            self.assertEqual(calls, ['worker', 'coordinator'])
+            self.assertEqual(args._console_control.data['pause_after_task'], task.name)
+
+    def test_pause_after_task_is_persisted_and_pause_overrides_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'console.json'
+            control = runner.ConsoleControl(path)
+            control.task = '001-work.md'
+            with patch('builtins.print'):
+                control.command('/pause after task')
+                self.assertEqual(runner.ConsoleControl(path).data['pause_after_task'], '001-work.md')
+                self.assertFalse(control.data['pause'])
+                control.command('/pause')
+            self.assertNotIn('pause_after_task', control.data)
+            self.assertTrue(control.data['pause'])
 
     def test_interrupted_delivery_is_retried(self):
         from types import SimpleNamespace

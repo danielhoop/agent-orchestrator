@@ -20,7 +20,7 @@ class WorkflowTests(unittest.TestCase):
             root = Path(directory)
             global_config = root / 'agent_orchestrator_global_config.json'
             project_config = root / 'project.json'
-            template = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orchestrator_config.json')
+            template = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orch_config.json')
             template.pop('independent_reviewer_sandbox', None)
             project_config.write_text(json.dumps(template), encoding='utf-8')
             with patch.object(runner, 'ROOT', root):
@@ -126,7 +126,7 @@ class WorkflowTests(unittest.TestCase):
             root = Path(directory)
             (root / 'tasks').mkdir()
             path = root / 'agent_orchestrator_config.json'
-            template = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orchestrator_config.json')
+            template = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orch_config.json')
             template.update(portable_config=True, project_dir=str(root), task_dir='tasks',
                             orch_history_dir='history', tool_commands={'git': ['git']},
                             tool_commands_by_platform={'windows': {'python': ['./.venv/Scripts/python.exe', '-B']},
@@ -134,7 +134,7 @@ class WorkflowTests(unittest.TestCase):
             runner.save(path, template)
             original = path.read_bytes()
             for platform, expected in (('windows', './.venv/Scripts/python.exe'), ('wsl', './.venv-linux/bin/python')):
-                args = SimpleNamespace(config=str(path), project_dir=None, task_dir=None, orch_history_dir=None,
+                args = SimpleNamespace(config=str(path), project_dir=str(root), orchestrator_root=str(root), task_dir=None, orch_history_dir=None,
                                        completed_file=None, max_tasks=None, status=True, resume_task=None)
                 with self.subTest(platform=platform), patch.object(runner, 'host_platform', return_value=platform):
                     config = runner.resolve_config(args)
@@ -148,7 +148,7 @@ class WorkflowTests(unittest.TestCase):
     def test_rejects_invalid_platform_commands(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.json'
-            config = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orchestrator_config.json')
+            config = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orch_config.json')
             config['tool_commands_by_platform'] = {'windows': {'python': []}}
             runner.save(path, config)
             with self.assertRaisesRegex(ValueError, 'tool_commands_by_platform'):
@@ -157,10 +157,10 @@ class WorkflowTests(unittest.TestCase):
     def test_default_completion_path_is_saved_and_reused(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            tasks = root / 'tasks'
-            tasks.mkdir()
+            tasks = root / '.agent_orch' / 'agent_orch_tasks'
+            tasks.mkdir(parents=True)
             path = root / 'agent_orchestrator_config.json'
-            template = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orchestrator_config.json')
+            template = runner.configuration(Path(__file__).resolve().parent.parent / 'agent_orch_config.json')
             runner.save(path, template)
             args = SimpleNamespace(config=str(path), project_dir=str(root), task_dir=None,
                                    orch_history_dir=None, completed_file=None, max_tasks=None,
@@ -170,8 +170,8 @@ class WorkflowTests(unittest.TestCase):
                 runner.execute(args)
             saved = json.loads(path.read_text(encoding='utf-8'))
             expected = str(tasks / '_completed.md')
-            self.assertEqual(saved['completed_file'], expected)
-            args.project_dir = None
+            self.assertEqual(saved['completed_file'], 'agent_orch_tasks/_completed.md')
+            args.project_dir = str(root)
             self.assertEqual(runner.resolve_config(args)['completed_file'], expected)
 
     def test_completion_record_imports_legacy_and_preserves_directories(self):
@@ -187,17 +187,54 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(runner.completed_names(target, first), {'001-task.md', '002-task.md'})
             self.assertEqual(runner.completed_names(target, second), {'003-task.md'})
 
+    def test_moved_project_recovers_interrupted_result_with_relative_history_key(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as directory:
+            original = Path(directory) / 'original'
+            original.mkdir()
+            args = SimpleNamespace(action='web', status=False, config=None, project_dir=str(original),
+                                   task_dir=None, orch_history_dir=None, completed_file=None, codex='codex')
+            config = runner.resolve_config(args)
+            tasks = Path(config['task_dir'])
+            task = tasks / '001-work.md'
+            task.write_text('# Work', encoding='utf-8')
+            config.update(workflow_mode='review_only', independent_reviewer_enabled=False)
+            snapshot = runner.portable_config(config)
+            snapshot['_relative_paths'] = True
+            base = Path(config['orch_history_dir']) / runner.directory_hash(tasks, config['orch_history_dir'])
+            state = {'phase': 'working_review', 'in_progress': True, 'active_workflow_mode': 'review_only',
+                     'active_final_review_phase': 'working_review', 'config': snapshot,
+                     'agent_result': ['PASS', 'Saved review result'], 'feedback': 'Earlier work',
+                     'worker_loops': 0, 'reviewer_loops': 0, 'implementation_complete': True}
+            runner.save(base / task.stem / 'state.json', state)
+            relocated = Path(directory) / 'moved'
+            shutil.copytree(original, relocated)
+            args.project_dir = str(relocated)
+            moved = runner.resolve_config(args)
+            moved.update(workflow_mode='review_only', independent_reviewer_enabled=False)
+            moved_tasks = Path(moved['task_dir'])
+            self.assertEqual(runner.directory_hash(tasks, config['orch_history_dir']),
+                             runner.directory_hash(moved_tasks, moved['orch_history_dir']))
+            args.resume_task = '001'
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke') as invoke, patch('builtins.print')):
+                runner.execute_task(args, moved, moved_tasks / task.name, Path(moved['orch_history_dir']))
+            invoke.assert_not_called()
+            entry = runner.inventory(moved_tasks, Path(moved['orch_history_dir']))[1][0]
+            self.assertEqual(entry['status'], 'tests_pending')
+            self.assertFalse(entry['review_pending'])
+
     def test_directory_defaults_and_history_lookup(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
-            (project / 'tasks').mkdir()
+            (project / '.agent_orch' / 'agent_orch_tasks').mkdir(parents=True)
             args = SimpleNamespace(config='unused', project_dir=str(project), task_dir=None, orch_history_dir=None)
             with patch.object(runner, 'configuration', return_value={}):
                 config = runner.resolve_config(args)
-            self.assertEqual(config['task_dir'], str(project / 'tasks'))
-            self.assertEqual(config['orch_history_dir'], str(project / '.orchestrator-history'))
-            self.assertEqual(config['completed_file'], str(project / 'tasks' / '_completed.md'))
-            self.assertEqual(args.config_path, Path('unused').resolve())
+            self.assertEqual(config['task_dir'], str(project / '.agent_orch' / 'agent_orch_tasks'))
+            self.assertEqual(config['orch_history_dir'], str(project / '.agent_orch' / '.agent_orch_history'))
+            self.assertEqual(config['completed_file'], str(project / '.agent_orch' / 'agent_orch_tasks' / '_completed.md'))
+            self.assertEqual(args.config_path, (project / '.agent_orch' / 'unused').resolve())
             self.assertEqual(config['project_dir'], str(project))
 
     def test_agent_launch_uses_project_directory(self):
@@ -297,8 +334,8 @@ class WorkflowTests(unittest.TestCase):
             tasks.mkdir()
             task = tasks / '001-check.md'
             task.write_text('# Check', encoding='utf-8')
-            config = runner.configuration(runner.ROOT / 'agent_orchestrator_config.json')
-            config.update(auto_commit=False, project_dir=str(root), agent_prompts_file='agent_prompts.json')
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(auto_commit=False, project_dir=str(root), orchestrator_root=str(root), agent_prompts_file='agent_prompts.json')
             prompts = root / 'agent_prompts.json'
             runner.save(prompts, {'phases': {'implement': 'Worker override'}})
             calls = []
@@ -325,7 +362,7 @@ class WorkflowTests(unittest.TestCase):
                 for name in ('001-first.md', '002-second.md'):
                     (tasks / name).write_text('# Work', encoding='utf-8')
                 history = root / 'history'
-                config = runner.configuration(runner.ROOT / 'agent_orchestrator_config.json')
+                config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
                 config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(history),
                               schedule='dependencies', workflow_mode='implement_only')
                 base, entries = runner.inventory(tasks, history)
@@ -365,6 +402,71 @@ class WorkflowTests(unittest.TestCase):
                                      ['finished', 'finished'])
                     self.assertCountEqual((tasks / '_completed.md').read_text(encoding='utf-8').splitlines(),
                                           ['001-first.md', '002-second.md'])
+
+    def test_disabling_independent_reviewer_keeps_review_and_tests_gates(self):
+        for mode in ('rigorous', 'review_only'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                tasks = root / 'tasks'
+                tasks.mkdir()
+                task = tasks / '001-check.md'
+                task.write_text('# Check', encoding='utf-8')
+                config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+                config.update(project_dir=str(root), workflow_mode=mode, independent_reviewer_enabled=False,
+                              initial_rework_by='working_reviewer')
+                args = SimpleNamespace(codex='codex', resume_task=None)
+                history = root / 'history'
+                base = history / runner.directory_hash(tasks)
+                state_path = base / task.stem / 'state.json'
+                calls = []
+
+                def invoke(command, role, prompt, *args, **kwargs):
+                    calls.append((role, prompt))
+                    return 'PASS', 'Checks passed.'
+
+                with (patch.object(runner, 'executable_command', return_value=[]),
+                      patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                    runner.execute_task(args, config, task, history)
+                    self.assertEqual([role for role, _ in calls], ['worker', 'working_reviewer'])
+                    self.assertTrue(json.loads(state_path.read_bytes())['review_complete'])
+                    if mode == 'review_only':
+                        entry = runner.inventory(tasks, history)[1][0]
+                        self.assertTrue(entry['tests_pending'])
+                        self.assertFalse((tasks / '_completed.md').exists())
+                        config['workflow_mode'] = 'tests_only'
+                        args.resume_task = '001'
+                        calls.clear()
+                        runner.execute_task(args, config, task, history)
+                        self.assertEqual([role for role, _ in calls], ['working_reviewer'])
+                        self.assertIn('Workflow mode: Tests only.', calls[0][1])
+                        self.assertNotIn('Fix issues yourself', calls[0][1])
+                    else:
+                        self.assertIn('Report PASS only when both checks pass.', calls[1][1])
+                self.assertEqual(json.loads(state_path.read_bytes())['phase'], 'done')
+                self.assertTrue((tasks / '_completed.md').exists())
+
+    def test_disabling_independent_reviewer_reroutes_a_stopped_independent_phase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '001-check.md'
+            task.write_text('# Check', encoding='utf-8')
+            history = root / 'history'
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(project_dir=str(root))
+            state_path = history / runner.directory_hash(tasks) / task.stem / 'state.json'
+            runner.save(state_path, {'phase': 'stopped', 'stopped_phase': 'independent_review', 'config': config,
+                                     'feedback': 'Keep the old findings.', 'worker_loops': 0, 'reviewer_loops': 0})
+            config['independent_reviewer_enabled'] = False
+            args = SimpleNamespace(codex='codex', resume_task='001')
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', return_value=('PASS', 'Verified')) as invoke, patch('builtins.print')):
+                runner.execute_task(args, config, task, history)
+            invoke.assert_called_once()
+            self.assertEqual(invoke.call_args.args[1], 'working_reviewer')
+            self.assertIn('Keep the old findings.', invoke.call_args.args[2])
+            self.assertEqual(json.loads(state_path.read_bytes())['phase'], 'done')
 
     def test_completion_commits_once(self):
         with tempfile.TemporaryDirectory() as directory:

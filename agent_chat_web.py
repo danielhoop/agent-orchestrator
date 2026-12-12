@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import copy
 import hashlib
 import os
 import tempfile
+from datetime import datetime, timezone
 from urllib.parse import urlsplit, parse_qs
 import secrets
 import threading
@@ -24,13 +26,21 @@ class AgentIntelligenceValidationError(ValueError):
         self.findings = findings
 
 
+class ResetRecoveryRequired(RuntimeError):
+    pass
+
+
+CHAT_INITIAL_MESSAGE_LIMIT = 200
+CHAT_OLDER_MESSAGE_LIMIT = 50
+
+
 class ChatService:
     """Persist chat turns and serialize calls to the Communicator session."""
     def __init__(self, args, config, invoke=None):
         self.args = args
         self.config = config
-        base = Path(config['orch_history_dir']) / runner.directory_hash(Path(config['task_dir']).resolve())
-        chat_root = Path(config['project_dir']) / '.orchestrator-history' / 'web-chat' / runner.directory_hash(Path(config['task_dir']).resolve())
+        base = Path(config['orch_history_dir']) / runner.directory_hash(Path(config['task_dir']).resolve(), Path(config['orch_history_dir']))
+        chat_root = Path(config['orch_history_dir']) / 'web-chat' / runner.directory_hash(Path(config['task_dir']).resolve(), Path(config['orch_history_dir']))
         self.history = chat_root / 'history.json'
         self.session = base / 'coordinator-session.json'
         self.communicator_session = base / 'communicator-session.json'
@@ -39,45 +49,176 @@ class ChatService:
         self.invoke = invoke or self._invoke
         self.worker = None
         self.busy = False
+        self.chat_cancel = None
+        self.chat_process = None
+        self.chat_cancellable = False
+        self.restart_required = False
         self.workflow_starting = False
         self.control = runner.create_console_control(args, config)
         self.control.event_sink = self._workflow_event
         self.progress = []
         self.messages = json.loads(self.history.read_text(encoding='utf-8')) if self.history.exists() else []
         if self.messages and self.messages[-1]['role'] == 'user':
-            self.messages.append({'role': 'error', 'text': 'The previous response was interrupted. Please send your message again.'})
+            message = ('The previous response was interrupted. Queued messages can be resumed.'
+                       if any(m.get('queued') for m in self.messages) else
+                       'The previous response was interrupted. Please send your message again.')
+            self.messages.append({'role': 'error', 'text': message, 'timestamp': self._message_timestamp()})
             self._save()
 
     def _save(self):
         runner.save(self.history, self.messages)
 
-    def state(self):
+    @staticmethod
+    def _message_timestamp():
+        return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+    def state(self, *, before=None, after=None):
         with self.lock:
             running = self.workflow_starting or bool(self.control.running and self.control.running.is_alive())
-            return {'messages': [dict(m) for m in self.messages],
-                    'busy': self.busy, 'workflow_running': running,
-                    'task': self.control.task, 'role': self.control.role}
+            coordinator = self.control.coordinator_process
+            cancellable = bool(self.control.coordinator_session_ready and coordinator and coordinator.poll() is None)
+            total_messages = len(self.messages)
+            if before is not None and after is not None:
+                raise ValueError('Choose either a message cursor before or after the current window.')
+            if before is not None:
+                try:
+                    end = max(0, min(int(before), total_messages))
+                except (TypeError, ValueError):
+                    raise ValueError('Invalid older message cursor.') from None
+                start = max(0, end - CHAT_OLDER_MESSAGE_LIMIT)
+                messages = self.messages[start:end]
+            elif after is not None:
+                try:
+                    start = max(0, min(int(after), total_messages))
+                except (TypeError, ValueError):
+                    raise ValueError('Invalid newer message cursor.') from None
+                messages = self.messages[start:]
+            else:
+                start = max(0, total_messages - CHAT_INITIAL_MESSAGE_LIMIT)
+                messages = self.messages[start:]
+            return {'messages': [dict(m) for m in messages],
+                    'message_start': start, 'total_messages': total_messages,
+                    'has_older_messages': start > 0,
+                    'queued_message_indexes': [index for index, message in enumerate(self.messages) if message.get('queued')],
+                    'busy': self.busy, 'chat_cancellable': self.chat_cancellable,
+                    'queued_messages': sum(bool(m.get('queued')) for m in self.messages), 'workflow_running': running,
+                    'coordinator_cancellable': bool(cancellable and self.control.active_interruptible_role == 'coordinator'),
+                    'workflow_cancellable_role': self.control.active_interruptible_role if cancellable else None,
+                    'task': self.control.task, 'role': self.control.role,
+                    'independent_reviewer_enabled': runner.independent_reviewer_enabled(self.config),
+                    'pause_after_role': self.control.data.get('pause_after_role'),
+                    'pause_after_task': bool(self.control.data.get('pause_after_task'))}
+
+    def search_messages(self, query, view='mixed'):
+        if not isinstance(query, str) or len(query) > 200:
+            raise ValueError('Enter a search of up to 200 characters.')
+        if view not in ('mixed', 'workflow', 'conversation'):
+            raise ValueError('Select a valid message view.')
+        needle = query.strip().casefold()
+        if not needle:
+            return {'messages': [], 'total_matches': 0}
+        matches = []
+        with self.lock:
+            for index, message in enumerate(self.messages):
+                role = message.get('role')
+                text = str(message.get('text', ''))
+                conversation = role == 'communicator' or (
+                    role == 'user' and message.get('channel') != 'workflow' and
+                    not text.lstrip().startswith('/'))
+                if view == 'conversation' and not conversation:
+                    continue
+                if view == 'workflow' and conversation:
+                    continue
+                if needle in text.casefold():
+                    matches.append({'index': index, **dict(message)})
+        return {'messages': matches, 'total_matches': len(matches)}
+
+    def workflow_role(self, role):
+        if role not in runner.WORKFLOW_PHASES.values():
+            raise ValueError('Invalid workflow role.')
+        if role == 'independent_reviewer' and not runner.independent_reviewer_enabled(self.config):
+            raise ValueError('Independent reviewer is disabled in workflow settings.')
+        return role
 
     def submit(self, message):
         if not isinstance(message, str) or not message.strip() or len(message) > 100000:
             raise ValueError('Enter a message of up to 100,000 characters.')
         with self.lock:
-            if self.busy:
-                raise RuntimeError('A response is already in progress.')
-            self.messages.append({'role': 'user', 'text': message})
+            if self.restart_required:
+                raise RuntimeError('Restart the orchestrator to apply saved configuration before continuing.')
+            if not self.busy:
+                self._ensure_previous_chat_stopped()
+            turn = {'role': 'user', 'text': message, 'timestamp': self._message_timestamp()}
+            if self.busy or any(m.get('queued') for m in self.messages):
+                turn['queued'] = True
+            self.messages.append(turn)
             try:
                 self._save()
             except BaseException:
                 self.messages.pop()
                 raise
-            self.busy = True
-            self.progress = []
-            self.worker = threading.Thread(target=self._answer, args=(message,), daemon=False)
-            try:
-                self.worker.start()
-            except BaseException:
-                self.busy = False
-                raise
+            if self.busy:
+                return
+            first = next((m for m in self.messages if m.get('queued')), turn)
+            self._start_chat_turn(first)
+
+    def _start_chat_turn(self, first):
+        was_queued = first.pop('queued', False)
+        try:
+            self._save()
+        except BaseException:
+            if was_queued:
+                first['queued'] = True
+            raise
+        self.busy = True
+        self.progress = []
+        self.chat_cancel = threading.Event()
+        self.chat_cancellable = True
+        self.worker = threading.Thread(target=self._answer, args=(first['text'],), daemon=False)
+        try:
+            self.worker.start()
+        except BaseException:
+            self.busy = self.chat_cancellable = False
+            if was_queued:
+                first['queued'] = True
+                self._save()
+            raise
+
+    def resume_queued_chat(self):
+        with self.lock:
+            if self.restart_required:
+                raise RuntimeError('Restart the orchestrator to apply saved configuration before continuing.')
+            if self.busy:
+                raise RuntimeError('A chat response is already in progress.')
+            self._ensure_previous_chat_stopped()
+            pending = next((m for m in self.messages if m.get('queued')), None)
+            if pending is None:
+                raise ValueError('No queued chat messages.')
+            self._start_chat_turn(pending)
+
+    def _ensure_previous_chat_stopped(self):
+        attempts = sorted(self.call_history.glob('[0-9][0-9][0-9][0-9]-attempt.json'))
+        if attempts:
+            attempt = json.loads(attempts[-1].read_text(encoding='utf-8-sig'))
+            if attempt.get('status') == 'started' and attempt.get('pid') and runner.process_alive(attempt['pid']):
+                raise RuntimeError('The previous chat process may still be running; wait for it to exit before sending another message.')
+
+    def _chat_process_started(self, process):
+        with self.lock:
+            self.chat_process = process
+            cancelled = self.chat_cancel and self.chat_cancel.is_set()
+        if cancelled:
+            runner.interrupt_chat_process(process)
+
+    def stop_chat(self):
+        with self.lock:
+            if not self.busy or not self.chat_cancellable:
+                raise RuntimeError('No chat response can be stopped right now.')
+            self.chat_cancel.set()
+            self.chat_cancellable = False
+            process = self.chat_process
+        if process:
+            runner.interrupt_chat_process(process)
 
     def _task_entry(self, identifier):
         folder = Path(self.config['task_dir']).resolve()
@@ -93,6 +234,23 @@ class ChatService:
         for entry in entries:
             entry['last_activity'] = runner.task_last_activity(base, entry)
         return entries
+
+    def task_history(self):
+        folder = Path(self.config['task_dir']).resolve()
+        base, entries = runner.inventory(folder, Path(self.config['orch_history_dir']), self.config.get('completed_file'))
+        tasks = []
+        for entry in entries:
+            history = base / Path(entry['file']).stem
+            attempts = []
+            for path in sorted(history.glob('[0-9][0-9][0-9][0-9]-attempt.json')):
+                attempt = json.loads(path.read_text(encoding='utf-8-sig'))
+                attempts.append({'number': path.name[:4], 'role': attempt.get('role', ''),
+                                 'phase': attempt.get('phase', ''), 'kind': attempt.get('kind', ''),
+                                 'status': attempt.get('status', ''), 'prompt': attempt.get('prompt', ''),
+                                 'response': attempt.get('response', '')})
+            if attempts:
+                tasks.append({'id': entry['id'], 'file': entry['file'], 'attempts': attempts})
+        return tasks
 
     def task(self, identifier):
         folder, base, entry = self._task_entry(identifier)
@@ -159,7 +317,27 @@ class ChatService:
         path = runner.agent_prompts_path(self.config)
         content = runner.read_agent_prompt_file(self.config)
         data = {} if content is None else json.loads(content.decode('utf-8-sig'))
+        config = dict(self.config)
+        config.setdefault('initial_rework_by', 'worker')
+        mode = runner.workflow_mode(config)
+        final_phase = 'independent_review' if runner.independent_reviewer_enabled(config) else 'working_review'
+        templates = {'phases': {}, 'chat': {}}
+        for phase, role in runner.WORKFLOW_PHASES.items():
+            state = {'feedback': '[Previous findings, if any]', 'last_worker_report': '[Worker report, when available]'}
+            prompt = runner.workflow_prompt(config, self.args, '[Task file path]', '[Task history path]',
+                                            state, phase, mode, final_phase, '[EDITABLE GUIDANCE]')
+            prompt = runner.append_review_python(prompt, config, role)
+            if role == 'coordinator':
+                prompt += runner.COORDINATOR_TOOL_INSTRUCTIONS
+            templates['phases'][phase] = runner.append_tool_commands(prompt, config)
+        for role in runner.DEFAULT_AGENT_PROMPTS['chat']:
+            prompt = runner.chat_prompt(config, role, '[User message]', getattr(self.args, 'config_path', None),
+                                        guidance='[EDITABLE GUIDANCE]')
+            settings = {'communicator_context': '[Runtime context file]'} if role == 'communicator' else {}
+            prompt = runner.append_tool_commands(prompt, config)
+            templates['chat'][role] = runner.append_communicator_bridge(prompt, role, settings)
         return {
+            'templates': templates,
             'prompts': runner.validate_agent_prompts(data, path),
             'path': str(path),
             'version': hashlib.sha256(content).hexdigest() if content is not None else None,
@@ -236,26 +414,110 @@ class ChatService:
     def workflow_mode(self):
         path, data, version = self._project_config_snapshot()
         return {'path': str(path), 'version': version, 'mode': runner.workflow_mode(data),
-                'modes': runner.WORKFLOW_MODES}
+                'modes': runner.WORKFLOW_MODES,
+                'independent_reviewer_enabled': runner.independent_reviewer_enabled(data),
+                'auto_decide': data.get('auto_decide', False),
+                'initial_rework_by': data['initial_rework_by'],
+                'max_worker_handoffs': data.get('max_worker_handoffs', data['max_worker_loops'])}
 
-    def save_workflow_mode(self, mode, version):
+    def save_workflow_mode(self, mode, version, independent_reviewer_enabled=None, initial_rework_by=None, max_worker_handoffs=None, auto_decide=None):
         if not isinstance(mode, str) or mode not in runner.WORKFLOW_MODES:
             raise ValueError('Select a valid workflow mode.')
+        if independent_reviewer_enabled is not None and type(independent_reviewer_enabled) is not bool:
+            raise ValueError('Independent reviewer must be enabled or disabled.')
+        if auto_decide is not None and type(auto_decide) is not bool:
+            raise ValueError('Auto decide must be enabled or disabled.')
+        if initial_rework_by is not None and initial_rework_by not in ('worker', 'working_reviewer'):
+            raise ValueError('Select a valid review fix strategy.')
+        if max_worker_handoffs is not None and (type(max_worker_handoffs) is not int or max_worker_handoffs < 0):
+            raise ValueError('Maximum worker handoffs must be a nonnegative whole number.')
         with runner.project_config_lock:
             path, data, current = self._project_config_snapshot()
             if version != current:
                 raise RuntimeError('Project configuration changed on disk. Reopen Workflow mode before saving.')
+            changes = {}
+            if auto_decide is not None and auto_decide != data.get('auto_decide', False):
+                changes['auto_decide'] = auto_decide
             if mode != runner.workflow_mode(data):
-                data['workflow_mode'] = mode
+                changes['workflow_mode'] = mode
+            if (independent_reviewer_enabled is not None
+                    and independent_reviewer_enabled != runner.independent_reviewer_enabled(data)):
+                changes['independent_reviewer_enabled'] = independent_reviewer_enabled
+            if initial_rework_by is not None and initial_rework_by != data['initial_rework_by']:
+                changes['initial_rework_by'] = initial_rework_by
+            if (max_worker_handoffs is not None and
+                    max_worker_handoffs != data.get('max_worker_handoffs', data['max_worker_loops'])):
+                changes['max_worker_handoffs'] = max_worker_handoffs
+            if changes:
+                data.update(changes)
                 runner.save(path, data)
-                self.config['workflow_mode'] = mode
+                self.config.update(changes)
             return self.workflow_mode()
+
+    CONFIG_FIELDS = ('task_dir', 'orch_history_dir', 'completed_file',
+                     'agent_prompts_file', 'review_python', 'portable_config', 'auto_commit',
+                     'schedule', 'independent_reviewer_sandbox', 'max_worker_loops',
+                     'max_reviewer_loops', 'tasks_per_session', 'task_group_sessions',
+                     'tool_commands', 'tool_commands_by_platform')
+
+    def project_settings(self):
+        path, data, version = self._project_config_snapshot()
+        return {'path': str(path), 'version': version,
+                'values': {key: data.get(key) for key in self.CONFIG_FIELDS},
+                'effective_paths': {key: self.config.get(key) for key in
+                                    ('project_dir', 'orchestrator_root', 'task_dir', 'orch_history_dir', 'completed_file')},
+                'effective_sandbox': runner.reviewer_sandbox(data),
+                'restart_required': self.restart_required,
+                'launch_options': {key: getattr(self.args, key, None) for key in
+                                   ('codex', 'port', 'max_tasks', 'schedule', 'skip_partial',
+                                    'allow_partial_dependencies', 'no_browser')}}
+
+    def save_project_settings(self, changes, version):
+        if not isinstance(changes, dict) or changes.keys() - set(self.CONFIG_FIELDS):
+            raise ValueError('Invalid configuration fields.')
+        with self.control.lock, self.lock:
+            if set(changes) - {'auto_commit'} and (self.busy or self.workflow_starting or (self.control.running and self.control.running.is_alive())):
+                raise RuntimeError('Wait for chat or pause the workflow before saving these configuration changes.')
+            with runner.project_config_lock:
+                path, data, current = self._project_config_snapshot()
+                if version != current:
+                    raise RuntimeError('Project configuration changed on disk. Reopen Config before saving.')
+                updated = dict(data)
+                for key, value in changes.items():
+                    if value is None:
+                        updated.pop(key, None)
+                    else:
+                        updated[key] = value
+                runner.validate_configuration(updated)
+                root = Path(self.config.get('orchestrator_root', Path(self.config['project_dir']) / '.agent_orch'))
+                def resolve_path(value):
+                    path = Path(value).expanduser()
+                    return (root / path).resolve() if not path.is_absolute() else path.resolve()
+                task_dir = resolve_path(updated.get('task_dir', 'agent_orch_tasks'))
+                history_dir = resolve_path(updated.get('orch_history_dir', '.agent_orch_history'))
+                if 'task_dir' in changes and changes['task_dir'] is not None and not task_dir.is_dir():
+                    raise ValueError('Task directory must exist before it can be selected.')
+                if history_dir in (task_dir, Path(self.config['project_dir']).resolve()):
+                    raise ValueError('History directory must be distinct from project and task directories.')
+                if updated != data:
+                    runner.save(path, updated)
+                    if 'auto_commit' in changes:
+                        self.config['auto_commit'] = bool(updated.get('auto_commit', False))
+                        self.control.auto_commit = self.config['auto_commit']
+                        if (self.control.auto_commit and self.control.task
+                                and runner.task_started_with_clean_tree(Path(self.config['project_dir']))):
+                            self.control.auto_commit_clean_task = self.control.task
+                    if set(changes) - {'auto_commit'}:
+                        self.restart_required = True
+                return self.project_settings()
 
     def reset_role(self, role):
         return {'reset': self.reset_roles([role])['reset']}
 
-    def reset_roles(self, roles):
-        valid_roles = (*runner.ROLES, 'coordinator', 'communicator')
+    def reset_roles(self, roles, force=False):
+        if type(force) is not bool:
+            raise ValueError('Force must be true or false.')
+        valid_roles = runner.AGENT_ROLES
         if not isinstance(roles, list) or not roles or any(role not in valid_roles for role in roles):
             raise ValueError('Select at least one valid role.')
         selected = set(roles)
@@ -263,19 +525,51 @@ class ChatService:
             if self.busy or self.workflow_starting or (self.control.running and self.control.running.is_alive()):
                 raise RuntimeError('Wait for chat or pause the workflow before resetting sessions.')
             base = self.session.parent
+            interrupted = []
             for entry in self.tasks():
                 role = runner.WORKFLOW_PHASES.get(entry['phase'])
                 if entry['status'] != 'running' or role not in selected:
                     continue
                 path = base / Path(entry['file']).stem / 'state.json'
-                if path.exists() and json.loads(path.read_text(encoding='utf-8-sig')).get('in_progress'):
-                    raise RuntimeError(f"Recover task {entry['id']} before resetting its {role} session.")
+                state = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else {}
+                if not state.get('in_progress'):
+                    continue
+                if not force:
+                    raise ResetRecoveryRequired(f"Recover task {entry['id']} before resetting its {role} session.")
+                history = path.parent
+                attempts = sorted(history.glob('[0-9][0-9][0-9][0-9]-attempt.json'))
+                threshold = state.get('delivery', {}).get('attempt_after', state.get('attempt_after', 0))
+                for attempt_path in attempts:
+                    if int(attempt_path.name[:4]) <= threshold:
+                        continue
+                    attempt = json.loads(attempt_path.read_text(encoding='utf-8-sig'))
+                    if attempt.get('status') == 'started' and attempt.get('pid') and runner.process_alive(attempt['pid']):
+                        raise RuntimeError(f"Task {entry['id']} has a running agent process. Wait for it to exit before resetting.")
+                interrupted.append((entry, role, path, state, attempts))
+
+            for entry, role, path, state, attempts in interrupted:
+                latest = max((int(attempt.name[:4]) for attempt in attempts), default=0)
+                state.setdefault('abandoned_calls', []).append({
+                    'role': role, 'phase': state['phase'], 'attempt_after': state.get('attempt_after', 0),
+                    'last_attempt': latest, 'reason': 'User forced a role session reset.',
+                    'had_result': 'agent_result' in state,
+                })
+                state.pop('agent_result', None)
+                state['in_progress'] = False
+                state['attempt_after'] = latest
+                if state.get('delivery'):
+                    state['delivery']['attempt_after'] = latest
+                    state['delivery'].pop('result', None)
+                    state['delivery'].pop('decision_retry', None)
+                runner.save(path, state)
 
             paths = []
             if 'coordinator' in selected:
                 paths.append(self.session)
             if 'communicator' in selected:
                 paths.append(self.communicator_session)
+            if 'decision_maker' in selected:
+                paths.extend(sorted(base.glob('*/decision-maker-session.json')))
             if selected.intersection(runner.ROLES):
                 paths.extend([base / 'sessions.json', *sorted(base.glob('sessions-group-*.json'))])
             updates = {}
@@ -297,24 +591,29 @@ class ChatService:
                 self._workflow_event('system', f'Sessions reset for {labels}. Their next calls start fresh.')
             return {'reset': len(updates), 'roles': sorted(reset)}
 
-    def _workflow_event(self, role, text):
+    def _workflow_event(self, role, text, channel=None):
         if not text:
             return
         with self.lock:
-            self.messages.append({'role': role, 'text': text})
+            message = {'role': role, 'text': text, 'timestamp': self._message_timestamp()}
+            if channel:
+                message['channel'] = channel
+            self.messages.append(message)
             self._save()
 
     def command(self, command):
         if not isinstance(command, str) or not command.strip() or len(command) > 100000:
             raise ValueError('Enter a command of up to 100,000 characters.')
         name = command.strip().split(maxsplit=1)[0].lower()
-        if not (name in ('/resume', '/start', '/pause', '/stop', '/message', '/messages', '/messagequeue', '/resetlimit', '/recentlimit', '/status') or name.startswith('/message@')):
+        if not (name in ('/resume', '/start', '/pause', '/stop', '/message', '/messages', '/messagequeue', '/edit', '/delete', '/resetlimit', '/catchup', '/status') or name.startswith('/message@')):
             raise ValueError('Unknown command. Open Actions for available commands.')
-        starting = name in ('/resume', '/start')
+        starting = name in ('/resume', '/start', '/catchup')
         with self.lock:
+            if starting and self.restart_required:
+                raise RuntimeError('Restart the orchestrator to apply saved configuration before starting work.')
             if starting and (self.workflow_starting or (self.control.running and self.control.running.is_alive())):
                 raise RuntimeError('Work is already active; pause it before starting another role.')
-            self.messages.append({'role': 'user', 'text': command})
+            self.messages.append({'role': 'user', 'text': command, 'timestamp': self._message_timestamp()})
             try:
                 self._save()
             except BaseException:
@@ -330,10 +629,36 @@ class ChatService:
                     self.workflow_starting = False
 
     def _answer(self, message):
+        while True:
+            self._answer_one(message)
+            with self.lock:
+                self.progress = []
+                self.chat_process = None
+                pending = next((m for m in self.messages if m.get('queued')), None)
+                if pending is None:
+                    self.busy = self.chat_cancellable = False
+                    return
+                pending.pop('queued', None)
+                try:
+                    self._save()
+                except OSError as exc:
+                    pending['queued'] = True
+                    self.messages.append({'role': 'error', 'text': f'Could not start queued message: {exc}',
+                                          'timestamp': self._message_timestamp()})
+                    self.busy = self.chat_cancellable = False
+                    return
+                message = pending['text']
+                self.chat_cancel = threading.Event()
+                self.chat_cancellable = True
+
+    def _answer_one(self, message):
         try:
             answer = self.invoke(message)
             response, actions = answer if isinstance(answer, tuple) else (answer, None)
             with self.lock:
+                if self.chat_cancel.is_set():
+                    raise runner.CallInterrupted('Chat response stopped.')
+                self.chat_cancellable = False
                 if not self.progress or self.progress[-1] != response:
                     self._workflow_event('communicator', response or '(No response returned.)')
             if actions and 'task_plan' in actions:
@@ -349,12 +674,13 @@ class ChatService:
                     self._forward_handoff(actions['handoff'])
                 except (OSError, ValueError, RuntimeError) as exc:
                     self._workflow_event('error', f'Handoff request could not be completed: {exc}')
+        except runner.CallInterrupted:
+            self._workflow_event('system', 'Chat response stopped.')
         except Exception as exc:
-            self._workflow_event('error', f'Chat failed: {exc}')
-        finally:
-            with self.lock:
-                self.progress = []
-                self.busy = False
+            if self.chat_cancel and self.chat_cancel.is_set():
+                self._workflow_event('system', 'Chat response stopped.')
+            else:
+                self._workflow_event('error', f'Chat failed: {exc}')
 
     def _progress(self, text):
         with self.lock:
@@ -374,13 +700,17 @@ class ChatService:
                 if handoff['resume'] and self.workflow_starting:
                     raise RuntimeError('The workflow is already starting.')
             self.control.forward_handoff(**handoff)
+            self._workflow_event('user', f"To {handoff['role']}: {handoff['text']}", channel='workflow')
 
     def _invoke(self, text):
         config = self.config
         role = 'communicator'
         session_path = self.communicator_session
         registry = json.loads(session_path.read_text(encoding='utf-8')) if session_path.exists() else {'roles': {}}
-        settings = dict(runner.role_settings(config, role), project_dir=config['project_dir'])
+        settings = dict(runner.role_settings(config, role), project_dir=config['project_dir'],
+                        task_dir=config.get('task_dir'), orchestrator_root=config.get('orchestrator_root'),
+                        tool_commands=config.get('tool_commands', {}),
+                        chat_cancel_event=self.chat_cancel, chat_process_started=self._chat_process_started)
         prompt = runner.chat_prompt(config, role, text)
         with tempfile.TemporaryDirectory(prefix='orchestrator-communicator-') as directory:
             context_path = Path(directory) / 'context.json'
@@ -417,6 +747,63 @@ class ChatService:
             self.control.running.join()
 
 
+class ProjectRegistry:
+    """Remember projects locally, including the effective paths used to open them."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = threading.RLock()
+
+    def list(self):
+        with self.lock:
+            if not self.path.exists():
+                return []
+            data = json.loads(self.path.read_text(encoding='utf-8'))
+            if not isinstance(data, list):
+                raise ValueError('Invalid project overview data.')
+            return data
+
+    def remember(self, args, config):
+        project = Path(config['project_dir'])
+        root = Path(config.get('orchestrator_root', project / '.agent_orch'))
+        entry = {'project_dir': str(project),
+                 'orchestrator_root': os.path.relpath(root, project).replace('\\', '/'),
+                 'config': os.path.relpath(args.config_path, root).replace('\\', '/'),
+                 'task_dir': os.path.relpath(config['task_dir'], root).replace('\\', '/'),
+                 'orch_history_dir': os.path.relpath(config['orch_history_dir'], root).replace('\\', '/'),
+                 'completed_file': os.path.relpath(config['completed_file'], root).replace('\\', '/')}
+        with self.lock:
+            entries = [item for item in self.list() if os.path.normcase(item['project_dir']) != os.path.normcase(entry['project_dir'])]
+            runner.save(self.path, [entry, *entries])
+        return entry
+
+    def update_paths(self, project_dir, changes):
+        path_fields = ('task_dir', 'orch_history_dir', 'completed_file')
+        if not any(key in changes for key in path_fields):
+            return
+        with self.lock:
+            entries = self.list()
+            for item in entries:
+                if os.path.normcase(item['project_dir']) == os.path.normcase(project_dir):
+                    for key in path_fields:
+                        if key in changes:
+                            if changes[key] is None:
+                                item.pop(key, None)
+                            else:
+                                item[key] = changes[key]
+                    runner.save(self.path, entries)
+                    break
+
+    def remove(self, project_dir):
+        if not isinstance(project_dir, str) or not project_dir.strip():
+            raise ValueError('Invalid project directory.')
+        with self.lock:
+            entries = self.list()
+            remaining = [item for item in entries if os.path.normcase(item['project_dir']) != os.path.normcase(project_dir)]
+            if len(remaining) != len(entries):
+                runner.save(self.path, remaining)
+
+
+
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -424,8 +811,48 @@ class LocalServer(ThreadingHTTPServer):
     def __init__(self, address, service):
         super().__init__(address, Handler)
         self.service = service
+        self.open_current_on_start = bool(getattr(service.args, 'project_dir', None))
+        self.project_lock = threading.RLock()
+        self.registry = None
+        self.project_services = {}
         self.token = secrets.token_urlsafe(32)
         self.host = f'127.0.0.1:{self.server_address[1]}'
+
+
+    def open_project(self, project_dir):
+        if not isinstance(project_dir, str) or not project_dir.strip():
+            raise ValueError('Enter a project directory.')
+        path = str(Path(project_dir).expanduser().resolve())
+        with self.project_lock:
+            key = os.path.normcase(path)
+            if key in self.project_services:
+                service, _ = self.project_services[key]
+            else:
+                saved = next ( (item for item in self.registry.list()
+                               if os.path.normcase(item['project_dir']) == key), None)
+                args = copy.copy(self.service.args)
+                args.project_dir = path
+                for field in ('config', 'task_dir', 'orch_history_dir', 'completed_file', 'orchestrator_root'):
+                    setattr(args, field, saved.get(field) if saved else None)
+                config = runner.resolve_config(args)
+                args.resolved_config = config
+                lock = runner.runner_lock(config)
+                lock.__enter__()
+                try:
+                    service = ChatService(args, config)
+                except BaseException:
+                    lock.__exit__(None, None, None)
+                    raise
+                self.project_services[key] = (service, lock)
+            self.registry.remember(service.args, service.config)
+            self.service = service
+            return {'project_dir': service.config['project_dir']}
+
+    def close_projects(self):
+        for service, lock in self.project_services.values():
+            service.wait()
+            if lock is not None:
+                lock.__exit__(None, None, None)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -457,6 +884,18 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == '/assets/markdown-it-15.0.3.min.js':
             bundle = (Path(__file__).parent / 'vendor' / 'markdown-it-15.0.3.min.js').read_bytes()
             self._send(200, bundle, 'text/javascript; charset=utf-8')
+        elif self.path == '/api/projects':
+            try:
+                self._json(200, {'projects': self.server.registry.list() if self.server.registry else [],
+                                 'current': self.server.service.config['project_dir'],
+                                 'open_current': self.server.open_current_on_start})
+            except (ValueError, OSError) as exc:
+                self._json(400, {'error': str(exc)})
+        elif self.path == '/api/project-settings':
+            try:
+                self._json(200, self.server.service.project_settings())
+            except (ValueError, OSError, KeyError) as exc:
+                self._json(400, {'error': str(exc)})
         elif self.path == '/api/workflow-mode':
             try:
                 self._json(200, self.server.service.workflow_mode())
@@ -472,6 +911,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.service.agent_prompts())
             except (ValueError, OSError) as exc:
                 self._json(400, {'error': str(exc)})
+        elif self.path == '/api/history':
+            try:
+                self._json(200, {'tasks': self.server.service.task_history()})
+            except (ValueError, OSError) as exc:
+                self._json(400, {'error': str(exc)})
         elif self.path == '/api/tasks':
             self._json(200, {'tasks': self.server.service.tasks()})
         elif urlsplit(self.path).path == '/api/task':
@@ -480,8 +924,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.service.task(identifier))
             except (ValueError, OSError) as exc:
                 self._json(400, {'error': str(exc)})
-        elif self.path == '/api/state':
-            self._json(200, self.server.service.state())
+        elif urlsplit(self.path).path == '/api/search-messages':
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                self._json(200, self.server.service.search_messages(
+                    query.get('q', [''])[0], query.get('view', ['mixed'])[0]))
+            except ValueError as exc:
+                self._json(400, {'error': str(exc)})
+        elif urlsplit(self.path).path == '/api/state':
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                before = query.get('before', [None])[0]
+                after = query.get('after', [None])[0]
+                self._json(200, self.server.service.state(before=before, after=after))
+            except ValueError as exc:
+                self._json(400, {'error': str(exc)})
         else:
             self._json(404, {'error': 'Not found.'})
 
@@ -490,7 +947,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {'error': 'Request rejected.'})
             return
         if self.path not in ('/api/messages', '/api/command', '/api/task', '/api/findings', '/api/reset-role',
-                             '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode'):
+                             '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode', '/api/open-project', '/api/remove-project', '/api/project-settings', '/api/stop-chat', '/api/stop-coordinator', '/api/stop-role', '/api/pause-after-role', '/api/resume-chat-queue'):
             self._json(404, {'error': 'Not found.'})
             return
         try:
@@ -500,8 +957,50 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError('Invalid request.')
+            if self.path == '/api/resume-chat-queue':
+                self.server.service.resume_queued_chat()
+                self._json(202, {'accepted': True})
+                return
+            if self.path == '/api/stop-coordinator':
+                self.server.service.control.stop_coordinator()
+                self._json(202, {'accepted': True})
+                return
+            if self.path in ('/api/stop-role', '/api/pause-after-role'):
+                role = data.get('role')
+                if self.path == '/api/stop-role':
+                    if role not in runner.WORKFLOW_PHASES.values():
+                        raise ValueError('Invalid workflow role.')
+                    self.server.service.control.stop_role(role)
+                else:
+                    role = self.server.service.workflow_role(role)
+                    self.server.service.control.pause_after_role(role)
+                self._json(202, {'accepted': True})
+                return
+            if self.path == '/api/stop-chat':
+                self.server.service.stop_chat()
+                self._json(202, {'accepted': True})
+                return
+            if self.path == '/api/remove-project':
+                if self.server.registry is None:
+                    raise ValueError('Project overview is unavailable.')
+                self.server.registry.remove(data.get('project_dir'))
+                self._json(200, {'removed': True})
+                return
+            if self.path == '/api/open-project':
+                if self.server.registry is None:
+                    raise ValueError('Project overview is unavailable.')
+                self._json(200, self.server.open_project(data.get('project_dir')))
+                return
+            if self.path == '/api/project-settings':
+                result = self.server.service.save_project_settings(data.get('changes'), data.get('version'))
+                if self.server.registry is not None:
+                    self.server.registry.update_paths(self.server.service.config['project_dir'], data['changes'])
+                self._json(200, result)
+                return
             if self.path == '/api/workflow-mode':
-                self._json(200, self.server.service.save_workflow_mode(data.get('mode'), data.get('version')))
+                self._json(200, self.server.service.save_workflow_mode(
+                    data.get('mode'), data.get('version'), data.get('independent_reviewer_enabled'),
+                    data.get('initial_rework_by'), data.get('max_worker_handoffs'), data.get('auto_decide')))
                 return
             if self.path == '/api/agent-intelligence':
                 self._json(200, self.server.service.save_agent_intelligence(data.get('changes'), data.get('version')))
@@ -510,7 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.service.save_agent_prompts(data.get('changes'), data.get('version')))
                 return
             if self.path == '/api/reset-roles':
-                self._json(200, self.server.service.reset_roles(data.get('roles')))
+                self._json(200, self.server.service.reset_roles(data.get('roles'), data.get('force', False)))
                 return
             if self.path == '/api/reset-role':
                 self._json(200, self.server.service.reset_role(data.get('role')))
@@ -529,6 +1028,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.service.submit(data.get('message'))
         except AgentIntelligenceValidationError as exc:
             self._json(400, {'error': str(exc), 'findings': exc.findings})
+            return
+        except ResetRecoveryRequired as exc:
+            self._json(409, {'error': str(exc), 'force_reset_available': True})
             return
         except RuntimeError as exc:
             self._json(409, {'error': str(exc)})
@@ -551,6 +1053,10 @@ def open_browser(url):
 def serve(args, config, port):
     service = ChatService(args, config)
     server = LocalServer(('127.0.0.1', port), service)
+    server.registry = ProjectRegistry(Path(__file__).parent / '.orchestrator-history' / 'projects.json')
+    if getattr(args, 'project_dir', None) or getattr(args, 'config', None):
+        server.registry.remember(args, config)
+    server.project_services[os.path.normcase(config['project_dir'])] = (service, None)
     url = f'http://{server.host}/'
     print(f'Chat ready at {url} (Ctrl+C to stop)', flush=True)
     if not getattr(args, 'no_browser', False):
@@ -561,4 +1067,4 @@ def serve(args, config, port):
         pass
     finally:
         server.server_close()
-        service.wait()
+        server.close_projects()

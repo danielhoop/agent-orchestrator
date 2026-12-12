@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Orchestrator chat</title>
+<title>Agent orchestrator</title>
 <style>
 :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; --bg: #f5f7fb; --surface: #fff; --text: #253047; --border: #e1e6ef; --muted: #69758a; --soft: #7a8597; --label: #66748b; --user: #e7edf8; --error: #a83132; --form-border: #cfd7e6; --button: #335acb; --button-text: #fff; --icon-hover: #edf1f8; --link: #2447a6; color: var(--text); background: var(--bg); }
 :root[data-theme="dark"] { color-scheme: dark; --bg: #141414; --surface: #1c1c1c; --text: #ededed; --border: #343434; --muted: #b4b4b4; --soft: #a3a3a3; --label: #bdbdbd; --user: #292929; --error: #ffa3a3; --form-border: #484848; --button: #e5e5e5; --button-text: #1a1a1a; --icon-hover: #333333; --link: #cfcfcf; }
@@ -14,13 +14,16 @@ header h1 { font-size: 17px; margin: 0; font-weight: 700; }
 header p { color: var(--muted); font-size: 13px; margin: 4px 0 0; }
 main { flex: 1; overflow-y: auto; padding: 28px 24px; }
 #history { max-width: 812px; margin: auto; display: flex; flex-direction: column; gap: 24px; }
+#older-status { max-width: 812px; margin: 0 auto 16px; color: var(--muted); text-align: center; font-size: 12px; }
 .empty { margin: 12vh auto 0; text-align: center; color: var(--soft); line-height: 1.6; }
 .turn { max-width: 100%; }
 .turn-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 7px; }
 .copy-button { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 5px; color: var(--muted); background: transparent; border-radius: 6px; }
-.turn-heading > .copy-button { opacity: 0; pointer-events: none; }
-.turn:hover .turn-heading > .copy-button, .turn:focus-within .turn-heading > .copy-button { opacity: 1; pointer-events: auto; }
-@media (hover: none) { .turn-heading > .copy-button { opacity: 1; pointer-events: auto; } }
+.turn-tools { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.turn-tools > .copy-button { opacity: 0; pointer-events: none; }
+.turn:hover .turn-tools > .copy-button, .turn:focus-within .turn-tools > .copy-button { opacity: 1; pointer-events: auto; }
+@media (hover: none) { .turn-tools > .copy-button { opacity: 1; pointer-events: auto; } }
+.turn-timestamp { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .copy-button:hover { color: var(--text); background: var(--icon-hover); }
 .copy-button:focus-visible { outline: 2px solid var(--button); outline-offset: 2px; }
 .copy-button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
@@ -50,16 +53,58 @@ footer form { max-width: 812px; margin: auto; border: 1px solid var(--form-borde
 textarea { display: block; width: 100%; min-height: 70px; max-height: 30vh; resize: vertical; border: 0; outline: 0; font: inherit; color: inherit; background: transparent; }
 textarea::placeholder { color: var(--soft); }
 .actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px; }
+.recipient-line { display: flex; flex: 1; min-width: 0; align-items: center; flex-wrap: wrap; gap: 8px; }
+.recipient-line label { margin-left: auto; font-size: 12px; color: var(--muted); }
+.recipient-line select { max-width: 170px; padding: 5px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.composer-buttons { display: flex; align-items: center; gap: 5px; }
+#pause-role, #stop-role { width: 36px; height: 36px; padding: 0; border-radius: 50%; font-size: 18px; }
+#pause-role { display: inline-grid; place-items: center; }
+#pause-role svg { width: 18px; height: 18px; fill: currentColor; }
+#pause-role-dialog { width: min(460px, 92vw); padding: 16px; }
 #status { font-size: 12px; color: var(--muted); }
+.chat-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#chat-view-menu { position: relative; }
+#chat-view-menu summary { display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; color: var(--muted); background: transparent; border: 1px solid var(--border); border-radius: 8px; font-size: 11px; font-weight: 500; cursor: pointer; list-style: none; }
+#chat-view-menu summary::-webkit-details-marker { display: none; }
+#chat-view-menu summary:hover { color: var(--text); background: var(--icon-hover); }
+#chat-view-menu svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#chat-view-options { position: absolute; top: calc(100% + 6px); left: 0; z-index: 3; width: 190px; padding: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 12px 30px #0003; }
+#chat-view-options button { display: block; width: 100%; padding: 8px; color: var(--text); background: transparent; text-align: left; font-size: 12px; }
+#chat-view-options button:hover, #chat-view-options button[aria-pressed="true"] { background: var(--icon-hover); }
+.message-search { position: relative; display: flex; align-items: center; width: clamp(170px, 24vw, 250px); }
+.message-search[hidden] { display: none; }
+.message-search input { width: 100%; padding: 7px 34px 7px 10px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; font: inherit; font-size: 12px; }
+.message-search input::-webkit-search-cancel-button { display: none; }
+.message-search input:focus-visible { outline: 2px solid var(--button); outline-offset: 2px; }
+.message-search svg { position: absolute; right: 10px; width: 16px; height: 16px; fill: none; stroke: var(--muted); stroke-width: 1.8; stroke-linecap: round; pointer-events: none; }
+.search-summary { max-width: 812px; margin: 0 auto -8px; color: var(--muted); font-size: 12px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 button { border: 0; background: var(--button); color: var(--button-text); font: inherit; font-size: 14px; font-weight: 600; padding: 9px 18px; border-radius: 8px; cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
+#send, #stop-chat { display: inline-grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 50%; }
+#send { background: #2974dc; color: #fff; }
+#send:hover:not(:disabled) { background: #1e61bd; }
+#stop-chat { background: #f0f0f0; color: #252525; }
+#stop-chat:hover:not(:disabled) { background: #d7d7d7; }
+#send svg, #stop-chat svg { width: 18px; height: 18px; }
+#send svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+#stop-chat svg { fill: currentColor; }
+#send:focus-visible, #stop-chat:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 #open-tasks { background: transparent; color: var(--text); border: 1px solid var(--border); }
 #open-tasks:hover { background: var(--icon-hover); }
 .header-actions { display: flex; align-items: center; gap: 10px; }
 .menu { position: relative; }
 .menu summary { cursor: pointer; list-style: none; border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; font-size: 13px; font-weight: 600; }
+.project-menu summary { width: 40px; height: 38px; padding: 0; display: grid; place-items: center; }
+.menu summary:hover { background: var(--icon-hover); }
+.menu summary svg { width: 20px; height: 20px; fill: currentColor; }
+#open-overview { display: block; width: 100%; text-align: left; background: transparent; color: var(--text); padding: 9px 10px; }
+#open-overview:hover { background: var(--icon-hover); }
 .menu summary::-webkit-details-marker { display: none; }
 .menu-panel { position: absolute; right: 0; top: calc(100% + 8px); width: min(390px, calc(100vw - 32px)); z-index: 2; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 30px #0003; padding: 14px; font-size: 13px; }
+.project-menu .menu-panel { width: min(230px, calc(100vw - 32px)); display: grid; gap: 4px; }
+.project-menu .menu-panel button { text-align: left; color: var(--text); background: transparent; padding: 9px 10px; }
+.project-menu .menu-panel button:hover { background: var(--icon-hover); }
 .menu-panel p { margin: 8px 0; color: var(--muted); line-height: 1.5; }
 .menu-panel [data-template] { cursor: pointer; border-radius: 5px; padding: 2px 4px; }
 .menu-panel [data-template]:hover, .menu-panel [data-template]:focus-visible { background: var(--icon-hover); outline: none; }
@@ -69,7 +114,7 @@ button:disabled { opacity: .5; cursor: default; }
 .turn.system .text { color: var(--muted); font-size: 13px; }
 dialog { width: min(1100px, 94vw); height: fit-content; max-height: calc(100dvh - 24px); overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 0; }
 dialog::backdrop { background: #0009; }
-#tasks-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+:is(#tasks-dialog, #history-dialog)[open] { display: flex; flex-direction: column; overflow: hidden; }
 .task-head { flex: none; display: flex; justify-content: space-between; align-items: center; padding: 16px; border-bottom: 1px solid var(--border); }
 .task-head h2 { margin: 0; font-size: 17px; }
 .task-layout { display: grid; grid-template-columns: minmax(180px, 260px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: 0; }
@@ -83,33 +128,43 @@ dialog::backdrop { background: #0009; }
 .task-meta { color: var(--muted); font-size: 13px; }
 .task-actions { display: flex; gap: 8px; margin: 12px 0; }
 .task-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.5; }
-#reset-dialog { width: min(460px, 92vw); }
+#reset-dialog, #force-reset-dialog { width: min(460px, 92vw); }
 #prompts-dialog, #project-settings-dialog { width: min(720px, 92vw); }
-:is(#reset-dialog, #prompts-dialog, #project-settings-dialog) { padding: 16px; }
-:is(#reset-dialog, #prompts-dialog, #project-settings-dialog) h2 { margin: 0 0 6px; font-size: 17px; }
+:is(#reset-dialog, #force-reset-dialog, #prompts-dialog, #project-settings-dialog) { padding: 16px; }
+:is(#reset-dialog, #force-reset-dialog, #prompts-dialog, #project-settings-dialog) h2 { margin: 0 0 6px; font-size: 17px; }
 #reset-roles { display: grid; gap: 6px; margin: 0; padding: 0; border: 0; }
 #reset-roles legend { margin-bottom: 4px; }
 #reset-dialog > p, #prompts-path, #project-settings-path { margin: 0 0 8px; overflow-wrap: anywhere; }
-:is(#reset-dialog, #prompts-dialog, #project-settings-dialog) .task-actions { margin: 8px 0 0; }
+:is(#reset-dialog, #force-reset-dialog, #prompts-dialog, #project-settings-dialog) .task-actions { margin: 8px 0 0; }
 #prompts-status:not(:empty), #reset-status:not(:empty) { margin: 8px 0 0; }
 :is(#prompts-path, #project-settings-path, #prompts-status, #reset-status):empty { display: none; }
 #project-settings-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
 #project-settings-fields .task-meta, #prompts-fields .task-meta { margin: 8px 0 0; }
+.config-section { border: 0; border-top: 1px solid var(--border); margin: 16px 0 0; padding: 12px 0 0; }
+.config-section legend { font-weight: 700; padding: 0 8px 0 0; }
+.config-row { display: grid; gap: 4px; margin: 10px 0; }
+.config-row input:not([type=checkbox]), .config-row select, .config-row textarea { width: 100%; min-width: 0; color: var(--text); background: var(--bg); border: 1px solid var(--form-border); border-radius: 7px; padding: 8px; font: inherit; }
+.config-row textarea { min-height: 90px; font-family: ui-monospace, monospace; }
+.config-row .task-meta { margin: 0 !important; }
+.config-effective { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 12px; color: var(--muted); }
 #project-settings-status { white-space: pre-line; overflow-wrap: anywhere; }
 #project-settings-status:not(:empty) { margin-top: 8px; }
 #project-settings-status ul { margin: 6px 0 0; padding-inline-start: 1.25rem; }
+.workflow-reviewer-option { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
 .workflow-mode-guide { margin-top: 12px; font-size: 13px; }
 .workflow-mode-guide summary { width: fit-content; cursor: pointer; font-weight: 600; }
 .workflow-mode-guide dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; margin: 8px 0 0; }
 .workflow-mode-guide dt { font-weight: 600; }
 .workflow-mode-guide dd { margin: 0; }
+.workflow-mode-guide > strong { display: block; margin-top: 14px; }
 @media (max-width: 480px) { .workflow-mode-guide dl { display: block; } .workflow-mode-guide dd + dt { margin-top: 6px; } }
 .agent-setting-row { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(120px, 2fr) minmax(90px, 1fr); gap: 6px 10px; align-items: center; }
 .agent-setting-row + .agent-setting-row { margin-top: 5px; }
-.agent-setting-row input, #workflow-mode { min-width: 0; width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--form-border); border-radius: 7px; padding: 7px; font: inherit; }
+.agent-setting-row input, #workflow-mode, #worker-handoff-limit { min-width: 0; width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--form-border); border-radius: 7px; padding: 7px; font: inherit; }
 .agent-setting-row input { padding-block: 5px; }
 @media (max-width: 520px) { .agent-setting-row { grid-template-columns: 1fr 1fr; } .agent-setting-row strong { grid-column: span 2; } }
 #prompt-target { max-width: 100%; padding: 6px; }
+#prompt-preview { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #prompt-text { field-sizing: content; min-height: 3lh; max-height: min(48dvh, 360px); margin-top: 8px; padding: 8px; border: 1px solid var(--form-border); border-radius: 8px; }
 #task-editor, #findings-editor { min-height: 340px; width: 100%; background: var(--bg); border: 1px solid var(--form-border); border-radius: 8px; padding: 12px; font-family: ui-monospace, monospace; }
 .task-review { border-top: 1px solid var(--border); margin-top: 18px; padding-top: 8px; }
@@ -120,17 +175,43 @@ dialog::backdrop { background: #0009; }
 #theme-toggle:focus-visible { outline: 2px solid var(--button); outline-offset: 2px; }
 #theme-toggle svg[hidden] { display: none; }
 #theme-toggle svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+[hidden] { display: none !important; }
+#overview { max-width: 812px; margin: 0 auto; }
+#overview h2 { margin-top: 0; }
+#project-list { display: grid; gap: 10px; margin: 20px 0; }
+.project-card { display: flex; align-items: center; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.project-open { min-width: 0; flex: 1; text-align: left; background: transparent; color: var(--text); padding: 16px; }
+.project-open:hover, .project-remove:hover { background: var(--icon-hover); }
+.project-remove { flex: none; display: grid; place-items: center; margin: 8px; padding: 8px; background: transparent; color: var(--muted); }
+.project-remove svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.project-card span { display: block; margin-top: 4px; color: var(--muted); font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
+#project-form { display: flex; gap: 8px; flex-wrap: wrap; }
+#project-path { flex: 1; min-width: 200px; color: var(--text); background: var(--surface); border: 1px solid var(--form-border); border-radius: 8px; padding: 10px; font: inherit; }
+#history-dialog[open] { height: min(800px, calc(100dvh - 24px)); }
+#history-dialog .task-layout { flex: 1; }
+#history-dialog .task-list { min-width: 0; }
+#history-search { width: 100%; padding: 8px; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--form-border); border-radius: 7px; }
+#history-roles { display: grid; gap: 5px; border: 0; margin: 14px 0; padding: 0; font-size: 13px; }
+#history-roles legend { font-weight: 600; margin-bottom: 6px; }
+.history-attempt { border-top: 1px solid var(--border); padding: 12px 0; }
+.history-attempt h3 { font-size: 15px; margin: 0 0 6px; }
+.history-attempt pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.5; }
+.history-attempt details summary { cursor: pointer; color: var(--link); }
+#overview-status { color: var(--error); overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
-<header><div><h1>Orchestrator chat</h1><p>Communicator · current project</p></div><div class="header-actions"><button type="button" id="open-tasks">Tasks</button><details class="menu"><summary>Actions</summary><div class="menu-panel"><div class="menu-buttons"><button type="button" data-command="/resume">Resume work</button><button type="button" data-command="/pause">Pause</button><button type="button" data-command="/status">Status</button><button type="button" id="open-prompts">Agent instructions…</button><button type="button" id="open-agent-intelligence">Agent intelligence…</button><button type="button" id="open-workflow-mode">Workflow mode…</button><button type="button" id="open-reset">Reset roles…</button></div><p>Double-click a command to insert a template; use Tab to move between fields.</p><p data-template="resume" tabindex="0" role="button"><code>/resume</code> · resume stopped work or continue the queue</p><p data-template="resume-role" tabindex="0" role="button"><code>/resume @reviewer #008</code> · resume a task with a role</p><p data-template="start" tabindex="0" role="button"><code>/start @worker #008 instructions</code> · start a role with guidance</p><p data-template="message" tabindex="0" role="button"><code>/message @reviewer text</code> · queue guidance for a role</p><p data-template="messages" tabindex="0" role="button"><code>/messages</code> · inspect queued guidance</p><p data-template="resetlimit" tabindex="0" role="button"><code>/resetlimit 008</code> · reset review limits for a stopped task</p><p data-template="recentlimit" tabindex="0" role="button"><code>/recentlimit latest</code> · reset the most recently worked-on task’s limits</p><p>Roles: worker, reviewer, independent_reviewer, coordinator.</p></div></details></div><button id="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"><svg id="moon-icon" aria-hidden="true" viewBox="0 0 24 24" hidden><path d="M20.5 14.1A8.5 8.5 0 0 1 9.9 3.5 8.5 8.5 0 1 0 20.5 14.1Z"/></svg><svg id="sun-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg></button></header>
-<main id="scroll"><div id="history" aria-live="polite"><p class="empty">Start a conversation with the Communicator.</p></div></main>
-<footer><form id="form"><textarea id="message" aria-label="Message to Communicator" placeholder="Write a message to Communicator…" maxlength="100000"></textarea><div class="actions"><span id="status">Enter to send · Shift+Enter for a new line</span><button id="send" type="submit">Send</button></div></form></footer>
+<header><div><div class="chat-title"><h1>Agent orchestrator</h1><details id="chat-view-menu" hidden><summary aria-label="Message view: All messages"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg><span>All messages</span></summary><div id="chat-view-options"><button type="button" data-chat-view="mixed">All messages</button><button type="button" data-chat-view="workflow">Orchestrator messages</button><button type="button" data-chat-view="conversation">Communicator messages</button></div></details><label id="message-search-wrap" class="message-search" hidden><span class="sr-only">Search messages</span><input id="message-search" type="search" maxlength="200" placeholder="Search messages…" autocomplete="off"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"></circle><path d="m16 16 4.2 4.2"></path></svg></label></div><p id="project-label">Projects</p></div><div class="header-actions"><button type="button" id="open-tasks">Tasks</button><details class="menu actions-menu"><summary>Actions</summary><div class="menu-panel"><div class="menu-buttons"><button type="button" data-command="/resume">Resume work</button><button type="button" data-command="/catchup">Catch up</button><button type="button" data-command="/pause">Pause</button><button type="button" data-command="/pause after task">Pause after task</button><button type="button" data-command="/status">Status</button></div><p>Double-click a command to insert a template; use Tab to move between fields.</p><p data-template="catchup" tabindex="0" role="button"><code>/catchup #028</code> · verify implemented tasks through a queue boundary</p><p data-template="resume" tabindex="0" role="button"><code>/resume</code> · resume stopped work or continue the queue</p><p data-template="resume-role" tabindex="0" role="button"><code>/resume @reviewer #008</code> · resume a task with a role</p><p data-template="start" tabindex="0" role="button"><code>/start @worker #008 instructions</code> · start a role with guidance</p><p data-template="message" tabindex="0" role="button"><code>/message @reviewer text</code> · queue guidance for a role</p><p data-template="messages" tabindex="0" role="button"><code>/messages</code> · inspect queued guidance</p><p data-template="resetlimit" tabindex="0" role="button"><code>/resetlimit 008</code> · reset review limits for a stopped task</p><p data-template="resetlimit-latest" tabindex="0" role="button"><code>/resetlimit latest</code> · reset the most recently worked-on task’s limits</p><p data-template="delete" tabindex="0" role="button"><code>/delete ID</code> · remove queued guidance</p><p data-template="edit" tabindex="0" role="button"><code>/edit ID text</code> · change queued guidance</p><p>Roles: worker, reviewer, independent_reviewer, coordinator.</p></div></details><details class="menu project-menu"><summary aria-label="Project menu" title="Project menu"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></summary><div class="menu-panel"><button type="button" id="open-overview">Projects</button><button type="button" id="open-prompts">Agent instructions…</button><button type="button" id="open-agent-intelligence">Agent intelligence…</button><button type="button" id="open-workflow-mode">Workflow mode…</button><button type="button" id="open-config">Config…</button><button type="button" id="open-reset">Reset roles…</button><button type="button" id="open-history">History…</button></div></details></div><button id="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"><svg id="moon-icon" aria-hidden="true" viewBox="0 0 24 24" hidden><path d="M20.5 14.1A8.5 8.5 0 0 1 9.9 3.5 8.5 8.5 0 1 0 20.5 14.1Z"/></svg><svg id="sun-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg></button></header>
+<main id="scroll"><section id="overview"><h2>Projects</h2><p class="task-meta">Choose a project to continue, or enter a directory to open another.</p><form id="project-form"><input id="project-path" aria-label="Project directory" placeholder="Project directory" required><button type="submit">Open project</button></form><p id="overview-status" role="status"></p><div id="project-list"></div></section><div id="older-status" role="status" hidden></div><div id="history" hidden aria-live="polite"><p class="empty">Start a conversation with the Communicator.</p></div></main>
+<footer hidden><form id="form"><textarea id="message" aria-label="Message to Communicator" placeholder="Write a message to Communicator…" maxlength="100000"></textarea><div class="actions"><div class="recipient-line"><span id="status">Enter to send · Shift+Enter for a new line</span><label for="recipient">Recipient</label><select id="recipient"><option value="communicator">Communicator</option><option value="worker">Worker</option><option value="working_reviewer">Reviewer</option><option value="independent_reviewer">Independent reviewer</option><option value="coordinator">Coordinator</option><option value="decision_maker">Decision maker</option></select></div><div class="composer-buttons"><button id="resume-chat-queue" type="button" hidden>Resume queued</button><button id="pause-role" type="button" aria-label="Pause after role" title="Pause after role" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button><button id="stop-role" type="button" aria-label="Interrupt role" title="Interrupt role" hidden>■</button><button id="stop-chat" type="button" aria-label="Interrupt response" title="Interrupt response" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg></button><button id="send" type="submit" aria-label="Send message" title="Send message"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div></div></form></footer>
+<dialog id="pause-role-dialog" aria-label="Pause scheduled"><p id="pause-role-text"></p><button id="close-pause-role" type="button">OK</button></dialog>
 <dialog id="tasks-dialog"><div class="task-head"><h2>Tasks</h2><button type="button" id="close-tasks">Close</button></div><div class="task-layout"><nav class="task-list" aria-label="Tasks"><button id="task-sort" type="button" aria-label="Sort: number ascending. Click to change sort order" title="Click to change sort order"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M7 12h10m-7 5h4"/></svg><span id="task-sort-label">Number A–Z</span></button><div id="task-list"></div></nav><section id="task-detail" class="task-detail"><p>Select a task to view its details.</p></section></div></dialog>
+<dialog id="history-dialog" aria-labelledby="history-title"><div class="task-head"><h2 id="history-title">History</h2><button type="button" id="close-history">Close</button></div><div class="task-layout"><nav class="task-list" aria-label="History filters and tasks"><label for="history-search">Search communications</label><input id="history-search" type="search" placeholder="Search keyword"><fieldset id="history-roles"><legend>Agent roles</legend><label><input type="checkbox" value="worker"> Worker</label><label><input type="checkbox" value="working_reviewer"> Reviewer</label><label><input type="checkbox" value="independent_reviewer"> Independent reviewer</label><label><input type="checkbox" value="coordinator"> Coordinator</label><label><input type="checkbox" value="decision_maker"> Decision maker</label></fieldset><p class="task-meta">No roles selected shows all roles.</p><div id="history-tasks"></div></nav><section id="history-detail" class="task-detail" aria-live="polite"><p>Select a task to view its communications.</p></section></div></dialog>
 <dialog id="prompts-dialog" aria-labelledby="prompts-title">
   <h2 id="prompts-title">Agent instructions</h2>
   <p class="task-meta" id="prompts-path"></p>
   <div id="prompts-fields" hidden>
+    <p class="task-meta">Edit the role guidance below. The preview shows the standard request assembled by the runner for the current workflow mode; placeholders are filled in during a task. Recovery, queued messages and tool context can add further instructions.</p>
     <label for="prompt-target">Workflow phase or chat role</label>
     <select id="prompt-target">
       <optgroup label="Workflow phases">
@@ -140,6 +221,7 @@ dialog::backdrop { background: #0009; }
         <option value="phases.reviewer_fix">Reviewer · fixes</option>
         <option value="phases.independent_review">Independent reviewer · review</option>
         <option value="phases.coordinator">Coordinator · decisions</option>
+        <option value="phases.make_decision">Decision maker · automatic decisions</option>
       </optgroup>
       <optgroup label="Chat roles">
         <option value="chat.communicator">Communicator · chat</option>
@@ -147,10 +229,12 @@ dialog::backdrop { background: #0009; }
         <option value="chat.worker">Worker · chat</option>
         <option value="chat.working_reviewer">Reviewer · chat</option>
         <option value="chat.independent_reviewer">Independent reviewer · chat</option>
+        <option value="chat.decision_maker">Decision maker · chat</option>
       </optgroup>
     </select>
     <textarea id="prompt-text" rows="3" aria-label="Instruction text"></textarea>
     <p class="task-meta">Saved instructions apply on the next phase or chat turn.</p>
+    <h3>Standard request preview</h3><pre id="prompt-preview"></pre>
   </div>
   <div class="task-actions">
     <button type="button" id="save-prompts" disabled>Save</button>
@@ -180,12 +264,23 @@ dialog::backdrop { background: #0009; }
     <label><input type="checkbox" value="working_reviewer"> Reviewer</label>
     <label><input type="checkbox" value="independent_reviewer"> Independent reviewer</label>
     <label><input type="checkbox" value="communicator"> Communicator</label>
+    <label><input type="checkbox" value="decision_maker"> Decision maker</label>
   </fieldset>
   <div class="task-actions">
     <button type="button" id="reset-session" disabled>OK</button>
     <button type="button" id="cancel-reset">Cancel</button>
   </div>
   <p id="reset-status" role="status"></p>
+</dialog>
+<dialog id="force-reset-dialog" aria-labelledby="force-reset-title">
+  <h2 id="force-reset-title">Interrupted role session</h2>
+  <p id="force-reset-message"></p>
+  <p>Force reset abandons the interrupted call and starts the role in a fresh session when the task resumes. Saved task progress and history are kept.</p>
+  <div class="task-actions">
+    <button type="button" id="confirm-force-reset">Force reset</button>
+    <button type="button" id="cancel-force-reset">Cancel</button>
+  </div>
+  <p id="force-reset-status" role="status"></p>
 </dialog>
 <script src="/assets/markdown-it-15.0.3.min.js"></script>
 <script>
@@ -209,6 +304,21 @@ themeToggle.addEventListener('click', () => {
 });
 themePreference.addEventListener('change', event => { if (!themeOverride) applyTheme(event.matches ? 'dark' : 'light'); });
 const token = '__CHAT_TOKEN__';
+const actionsMenu = document.querySelector('.actions-menu');
+const projectMenu = document.querySelector('.project-menu');
+document.addEventListener('click', event => {
+  for (const menu of [actionsMenu, projectMenu]) {
+    if (menu.open && !menu.contains(event.target)) menu.open = false;
+  }
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') {
+    for (const menu of [actionsMenu, projectMenu]) {
+      if (menu.open) { menu.open = false; menu.querySelector('summary').focus(); }
+    }
+  }
+});
+
 function requestDialogClose(dialog) {
   if (typeof dialog.requestClose === 'function') dialog.requestClose();
   else if (dialog.dispatchEvent(new Event('cancel', {cancelable: true}))) dialog.close();
@@ -249,7 +359,7 @@ let promptDraft = null;
 let promptLoad = 0;
 
 document.querySelector('#open-prompts').addEventListener('click', async () => {
-  document.querySelector('.menu').open = false;
+  projectMenu.open = false;
   const load = ++promptLoad;
   promptsFields.hidden = true;
   savePrompts.disabled = true;
@@ -273,11 +383,17 @@ document.querySelector('#open-prompts').addEventListener('click', async () => {
 function showPrompt() {
   const [section, key] = promptTarget.value.split('.');
   promptText.value = promptDraft[section][key];
+  updatePromptPreview();
+}
+function updatePromptPreview() {
+  const [section, key] = promptTarget.value.split('.');
+  document.querySelector('#prompt-preview').textContent = promptSnapshot.templates[section][key].replace('[EDITABLE GUIDANCE]', promptDraft[section][key]);
 }
 promptTarget.addEventListener('change', showPrompt);
 promptText.addEventListener('input', () => {
   const [section, key] = promptTarget.value.split('.');
   promptDraft[section][key] = promptText.value;
+  updatePromptPreview();
   savePrompts.disabled = false;
   promptsStatus.textContent = '';
 });
@@ -325,7 +441,7 @@ const settingsPath = document.querySelector('#project-settings-path');
 const settingsTitle = document.querySelector('#project-settings-title');
 const roleLabels = {
   worker: 'Worker', working_reviewer: 'Working reviewer', independent_reviewer: 'Independent reviewer',
-  coordinator: 'Coordinator', communicator: 'Communicator'
+  coordinator: 'Coordinator', communicator: 'Communicator', decision_maker: 'Decision maker'
 };
 const modeDescriptions = {
   rigorous: 'Implement changes, review the code, and run the required tests.',
@@ -375,6 +491,31 @@ function modeFields(data) {
   const select = document.createElement('select'); select.id = 'workflow-mode';
   for (const [value, text] of Object.entries(data.modes)) select.add(new Option(text, value));
   select.value = data.mode;
+  const reviewerOption = document.createElement('label'); reviewerOption.className = 'workflow-reviewer-option';
+  const independentReviewer = document.createElement('input'); independentReviewer.type = 'checkbox';
+  independentReviewer.checked = data.independent_reviewer_enabled;
+  independentReviewer.setAttribute('aria-describedby', 'workflow-reviewer-note');
+  reviewerOption.append(independentReviewer, 'Enable independent reviewer');
+  const reviewerNote = document.createElement('p'); reviewerNote.className = 'task-meta';
+  reviewerNote.id = 'workflow-reviewer-note';
+  reviewerNote.textContent = 'When disabled, the working reviewer handles the review and tests required by the selected mode.';
+  const autoOption = document.createElement('label'); autoOption.className = 'workflow-reviewer-option';
+  const autoDecide = document.createElement('input'); autoDecide.type = 'checkbox'; autoDecide.checked = !!data.auto_decide;
+  autoOption.append(autoDecide, 'Auto decide');
+  const autoNote = document.createElement('p'); autoNote.className = 'task-meta';
+  autoNote.textContent = 'When a role requests a decision, the decision maker chooses a default and may propose tasks and dependencies. The coordinator applies the plan; prerequisites run before the original role resumes.';
+  const fixOption = document.createElement('label'); fixOption.className = 'workflow-reviewer-option';
+  const directFix = document.createElement('input'); directFix.type = 'checkbox';
+  directFix.checked = data.initial_rework_by === 'working_reviewer';
+  fixOption.append(directFix, 'Reviewer fixes directly — don’t send review findings back to the worker');
+  const fixNote = document.createElement('p'); fixNote.className = 'task-meta';
+  fixNote.textContent = 'An explicitly unfinished implementation can still be returned to the worker before review.';
+  const limitLabel = document.createElement('label'); limitLabel.htmlFor = 'worker-handoff-limit';
+  limitLabel.textContent = 'Maximum worker review handoffs before the reviewer fixes directly';
+  const limit = document.createElement('input'); limit.id = 'worker-handoff-limit'; limit.type = 'number';
+  limit.min = '0'; limit.step = '1'; limit.required = true; limit.value = data.max_worker_handoffs;
+  const updateLimit = () => { limit.disabled = directFix.checked; limitLabel.hidden = directFix.checked; limit.hidden = directFix.checked; };
+  directFix.addEventListener('change', updateLimit); updateLimit();
   const guide = document.createElement('details'); guide.className = 'workflow-mode-guide';
   const summary = document.createElement('summary'); summary.textContent = 'What each mode does';
   const descriptions = document.createElement('dl');
@@ -384,21 +525,93 @@ function modeFields(data) {
     descriptions.append(term, description);
   }
   const note = document.createElement('p'); note.className = 'task-meta';
-  note.textContent = 'A task is complete after code review and required tests both pass. Review only and Implementation only let dependent work proceed while verification is pending.';
-  guide.append(summary, descriptions, note);
-  settingsFields.append(label, select, guide);
-  return () => ({mode: select.value});
+  note.textContent = 'A task is complete after code review and required tests both pass. Implement and review and Implementation only let dependent work proceed while verification is pending.';
+  const followUpHeading = document.createElement('strong');
+  followUpHeading.textContent = 'Review and test after implementation';
+  const followUp = document.createElement('p'); followUp.className = 'task-meta';
+  followUp.textContent = 'For implemented tasks with checks still pending, choose Rigorous for both review and tests, Implement and review for the missing review, or Implement and test for the missing tests. Tasks are selected in queue order, subject to dependencies. Rigorous and Implement and review can also start new tasks.';
+  guide.append(summary, descriptions, note, followUpHeading, followUp);
+  settingsFields.append(label, select, guide, reviewerOption, reviewerNote, autoOption, autoNote, fixOption, fixNote, limitLabel, limit);
+  return () => ({mode: select.value, independent_reviewer_enabled: independentReviewer.checked,
+    initial_rework_by: directFix.checked ? 'working_reviewer' : 'worker', max_worker_handoffs: Number(limit.value), auto_decide: autoDecide.checked});
+}
+
+function configFields(data) {
+  const values = data.values, controls = new Map();
+  const note = document.createElement('p'); note.className = 'task-meta';
+  note.textContent = 'Automatic commits apply immediately, including to the current task. Pause work and restart to apply other configuration changes. Command-line overrides take precedence. Task or history path changes do not move existing data.';
+  settingsFields.append(note);
+  function section(title) {
+    const fieldset = document.createElement('fieldset'); fieldset.className = 'config-section';
+    const legend = document.createElement('legend'); legend.textContent = title; fieldset.append(legend); settingsFields.append(fieldset); return fieldset;
+  }
+  function field(parent, key, label, type, help, options) {
+    const row = document.createElement('div'); row.className = 'config-row';
+    const labelEl = document.createElement('label'); labelEl.htmlFor = 'config-' + key; labelEl.textContent = label;
+    const input = document.createElement(type === 'select' ? 'select' : type === 'json' ? 'textarea' : 'input');
+    input.id = labelEl.htmlFor;
+    if (type === 'select') for (const [value, text] of options) input.add(new Option(text, value));
+    else if (type !== 'json') input.type = type;
+    const initial = values[key];
+    if (type === 'checkbox') input.checked = initial === true;
+    else if (type === 'json') input.value = initial == null ? '' : JSON.stringify(initial, null, 2);
+    else input.value = initial == null ? '' : String(initial);
+    if (type === 'number') { input.min = key === 'tasks_per_session' ? '1' : '0'; input.step = '1'; input.required = true; }
+    row.append(labelEl, input);
+    if (help) { const hint = document.createElement('p'); hint.className = 'task-meta'; hint.textContent = help; row.append(hint); }
+    parent.append(row); controls.set(key, {input, type, initial});
+  }
+  const run = section('Execution');
+  field(run, 'auto_commit', 'Automatically commit completed tasks', 'checkbox', 'Commits when the selected mode finishes; the message identifies any pending review or tests. The working tree must have been clean at task start or at a later checkpoint. All changes present at completion are included.');
+  field(run, 'schedule', 'Task scheduling', 'select', '', [['', 'Default (fixed order)'], ['fixed', 'Fixed order'], ['dependencies', 'Dependencies']]);
+  field(run, 'portable_config', 'Keep paths portable', 'checkbox', 'Prevent the runner from saving resolved paths and command-line overrides into the project config.');
+  field(run, 'independent_reviewer_sandbox', 'Independent reviewer sandbox', 'select', 'Inherited setting currently: ' + data.effective_sandbox, [['', 'Inherit global setting'], ['workspace-write', 'Workspace write'], ['read-only', 'Read only']]);
+  const limits = section('Review and sessions');
+  field(limits, 'max_worker_loops', 'Maximum unfinished-work continuations and reviewer correction cycles', 'number', 'The separate worker handoff limit is in Workflow mode.');
+  field(limits, 'max_reviewer_loops', 'Maximum independent-review correction cycles', 'number');
+  field(limits, 'tasks_per_session', 'Completed tasks per role session', 'number', 'Used when task groups are not configured.');
+  field(limits, 'task_group_sessions', 'Task session groups (JSON)', 'json', 'Example: [["001", "002"], ["003"]]. Leave blank for no groups.');
+  const paths = section('Paths');
+  const effective = document.createElement('pre'); effective.className = 'config-effective';
+  effective.textContent = 'Currently in use:\n' + Object.entries(data.effective_paths).map(([key, value]) => key + ': ' + (value || '(default)')).join('\n'); paths.append(effective);
+  field(paths, 'task_dir', 'Task directory', 'text', 'Relative to the orchestrator root; leave blank for the default.');
+  field(paths, 'orch_history_dir', 'History directory', 'text', 'Relative to the orchestrator root; leave blank for the default.');
+  field(paths, 'completed_file', 'Completion record', 'text', 'Relative to the orchestrator root; leave blank for the default.');
+  field(paths, 'agent_prompts_file', 'Agent instructions file', 'text', 'Relative to the orchestrator root; leave blank for the default.');
+  field(paths, 'review_python', 'Reviewer Python interpreter', 'text', 'Relative to the project directory; used when no Python tool command is configured.');
+  const tools = section('Tool commands');
+  field(tools, 'tool_commands', 'Tool commands (JSON)', 'json', 'Map tool names to command argument arrays, for example {"python": ["python3"]}.');
+  field(tools, 'tool_commands_by_platform', 'Platform overrides (JSON)', 'json', 'Optional mappings for windows, wsl, linux, and macos.');
+  const launch = section('Current launch options');
+  const launchNote = document.createElement('p'); launchNote.className = 'task-meta'; launchNote.textContent = 'These options are selected when starting the orchestrator.'; launch.append(launchNote);
+  const launchValues = document.createElement('pre'); launchValues.className = 'config-effective';
+  launchValues.textContent = Object.entries(data.launch_options).map(([key, value]) => key + ': ' + (value ?? '(default)')).join('\n'); launch.append(launchValues);
+  return () => {
+    const changes = {};
+    for (const [key, {input, type, initial}] of controls) {
+      let value;
+      if (type === 'checkbox') value = input.checked;
+      else if (type === 'number') value = Number(input.value);
+      else if (type === 'json') {
+        if (!input.value.trim()) value = null;
+        else { try { value = JSON.parse(input.value); } catch { throw new Error('Enter valid JSON for ' + key + '.'); } }
+      } else value = input.value.trim() || null;
+      if (JSON.stringify(value) !== JSON.stringify(initial) && !(initial == null && value === false && type === 'checkbox')) changes[key] = value;
+    }
+    return {changes};
+  };
 }
 
 function showProjectFields(data) {
   settingsSnapshot = data;
   settingsPath.textContent = data.path;
   settingsFields.replaceChildren();
-  readSettings = settingsEndpoint === '/api/agent-intelligence' ? intelligenceFields(data) : modeFields(data);
+  readSettings = settingsEndpoint === '/api/agent-intelligence' ? intelligenceFields(data) :
+    settingsEndpoint === '/api/project-settings' ? configFields(data) : modeFields(data);
   settingsFields.hidden = false;
 }
 async function openProjectSettings(endpoint, title, saveLabel) {
-  document.querySelector('.menu').open = false;
+  projectMenu.open = false;
   const load = ++settingsLoad;
   settingsEndpoint = endpoint;
   settingsTitle.textContent = title;
@@ -421,6 +634,8 @@ document.querySelector('#open-agent-intelligence').addEventListener('click', () 
   openProjectSettings('/api/agent-intelligence', 'Agent intelligence', 'Validate and save'));
 document.querySelector('#open-workflow-mode').addEventListener('click', () =>
   openProjectSettings('/api/workflow-mode', 'Workflow mode', 'Save'));
+document.querySelector('#open-config').addEventListener('click', () =>
+  openProjectSettings('/api/project-settings', 'Config', 'Save'));
 settingsClose.addEventListener('click', () => requestDialogClose(settingsDialog));
 settingsDialog.addEventListener('cancel', event => { if (settingsSaving) event.preventDefault(); });
 settingsFields.addEventListener('input', () => {
@@ -430,14 +645,15 @@ settingsFields.addEventListener('input', () => {
 document.querySelector('#project-settings-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (settingsSave.disabled) return;
-  const edit = readSettings();
+  let edit;
+  try { edit = readSettings(); } catch (error) { settingsStatus.textContent = error.message; return; }
   const intelligence = settingsEndpoint === '/api/agent-intelligence';
-  if (intelligence && !Object.keys(edit.changes).length) { settingsSave.disabled = true; return; }
+  if ((intelligence || settingsEndpoint === '/api/project-settings') && !Object.keys(edit.changes).length) { settingsSave.disabled = true; return; }
   settingsSaving = settingsSave.disabled = settingsFields.disabled = settingsClose.disabled = true;
   settingsStatus.textContent = intelligence ? 'Validating model and reasoning settings…' : 'Saving…';
   try {
     showProjectFields(await postSettings(settingsEndpoint, {...edit, version: settingsSnapshot.version}));
-    settingsStatus.textContent = intelligence ? 'Validated and saved.' : 'Saved. Applies to the next task or resume.';
+    settingsStatus.textContent = intelligence ? 'Validated and saved.' : settingsEndpoint === '/api/project-settings' ? (settingsSnapshot.restart_required ? 'Saved. Restart the orchestrator to apply the remaining settings.' : 'Saved and applied.') : 'Saved. Applies to the next task or resume.';
   } catch (error) {
     settingsStatus.textContent = error.message;
     if (Array.isArray(error.findings) && error.findings.length) {
@@ -455,6 +671,10 @@ document.querySelector('#project-settings-form').addEventListener('submit', asyn
   }
 });
 
+const forceResetDialog = document.querySelector('#force-reset-dialog');
+const forceResetButton = document.querySelector('#confirm-force-reset');
+const cancelForceReset = document.querySelector('#cancel-force-reset');
+const forceResetStatus = document.querySelector('#force-reset-status');
 const resetDialog = document.querySelector('#reset-dialog');
 const resetButton = document.querySelector('#reset-session');
 const cancelReset = document.querySelector('#cancel-reset');
@@ -462,7 +682,7 @@ const resetStatus = document.querySelector('#reset-status');
 const resetRoles = document.querySelector('#reset-roles');
 const roleCheckboxes = [...resetRoles.querySelectorAll('input')];
 document.querySelector('#open-reset').addEventListener('click', () => {
-  document.querySelector('.menu').open = false;
+  projectMenu.open = false;
   for (const box of roleCheckboxes) box.checked = false;
   resetButton.disabled = true;
   resetStatus.textContent = '';
@@ -485,9 +705,33 @@ resetButton.addEventListener('click', async () => {
     if (result.reset) resetDialog.close();
     else resetStatus.textContent = 'No saved sessions for the selected roles.';
   } catch (error) {
-    resetStatus.textContent = error.message;
+    if (error.forceResetAvailable) {
+      document.querySelector('#force-reset-message').textContent = error.message;
+      forceResetStatus.textContent = '';
+      forceResetDialog.showModal();
+    } else {
+      resetStatus.textContent = error.message;
+    }
   } finally {
     resetButton.disabled = cancelReset.disabled = resetRoles.disabled = false;
+  }
+});
+cancelForceReset.addEventListener('click', () => requestDialogClose(forceResetDialog));
+forceResetDialog.addEventListener('cancel', event => {
+  if (cancelForceReset.disabled) event.preventDefault();
+});
+forceResetButton.addEventListener('click', async () => {
+  const roles = roleCheckboxes.filter(box => box.checked).map(box => box.value);
+  forceResetButton.disabled = cancelForceReset.disabled = true;
+  forceResetStatus.textContent = 'Resetting…';
+  try {
+    await postSettings('/api/reset-roles', {roles, force: true});
+    forceResetDialog.close();
+    resetDialog.close();
+  } catch (error) {
+    forceResetStatus.textContent = error.message;
+  } finally {
+    forceResetButton.disabled = cancelForceReset.disabled = false;
   }
 });
 
@@ -500,7 +744,9 @@ async function taskRequest(url, options) {
   const response = await fetch(url, options); const data = await response.json();
   if (!response.ok) {
     const error = new Error(data.error || 'Request failed');
+    error.httpStatus = response.status;
     error.findings = data.findings;
+    error.forceResetAvailable = data.force_reset_available === true;
     throw error;
   }
   return data;
@@ -583,10 +829,151 @@ document.querySelector('#open-tasks').addEventListener('click', async () => { tr
 document.querySelector('#close-tasks').addEventListener('click', () => requestDialogClose(taskDialog));
 taskDialog.addEventListener('cancel', event => { if ((taskEditing || findingsEditing) && !confirm('Discard unsaved changes?')) event.preventDefault(); else { taskEditing = false; findingsEditing = false; } });
 
+const historyDialog = document.querySelector('#history-dialog'), historySearch = document.querySelector('#history-search');
+const historyRoles = document.querySelector('#history-roles'), historyTasks = document.querySelector('#history-tasks');
+const historyDetail = document.querySelector('#history-detail');
+let recordedTasks = [], selectedHistoryTask = null;
+function matchingHistoryAttempts(task) {
+  const roles = [...historyRoles.querySelectorAll('input:checked')].map(input => input.value);
+  const query = historySearch.value.trim().toLocaleLowerCase();
+  return task.attempts.filter(attempt => (!roles.length || roles.includes(attempt.role)) &&
+    (!query || [task.id, task.file, attempt.role, attempt.phase, attempt.prompt, attempt.response]
+      .some(value => String(value || '').toLocaleLowerCase().includes(query))));
+}
+function renderHistory() {
+  historyTasks.replaceChildren(); historyDetail.replaceChildren();
+  const visible = recordedTasks.filter(task => matchingHistoryAttempts(task).length);
+  if (!visible.length) { historyTasks.textContent = 'No matching task history.'; selectedHistoryTask = null; }
+  else {
+    if (!visible.some(task => task.id === selectedHistoryTask)) selectedHistoryTask = visible[0].id;
+    for (const task of visible) {
+      const button = taskButton(task.id + ' · ' + task.file, () => { selectedHistoryTask = task.id; renderHistory(); });
+      if (task.id === selectedHistoryTask) button.setAttribute('aria-current', 'true');
+      historyTasks.append(button);
+    }
+    const task = visible.find(item => item.id === selectedHistoryTask);
+    const heading = document.createElement('h2'); heading.textContent = task.file; historyDetail.append(heading);
+    for (const attempt of matchingHistoryAttempts(task)) {
+      const section = document.createElement('section'); section.className = 'history-attempt';
+      const title = document.createElement('h3'); title.textContent = 'Attempt ' + attempt.number + ' · ' + attempt.role.replaceAll('_', ' ') + ' · ' + attempt.phase.replaceAll('_', ' ');
+      const meta = document.createElement('p'); meta.className = 'task-meta'; meta.textContent = [attempt.status, attempt.kind].filter(Boolean).join(' · ');
+      const request = document.createElement('details'), summary = document.createElement('summary'), prompt = document.createElement('pre');
+      summary.textContent = 'Request'; prompt.textContent = attempt.prompt || '(No request recorded)'; request.append(summary, prompt);
+      const responseTitle = document.createElement('strong'); responseTitle.textContent = 'Response';
+      const response = document.createElement('pre'); response.textContent = attempt.response || '(No response recorded)';
+      section.append(title, meta, request, responseTitle, response); historyDetail.append(section);
+    }
+  }
+}
+document.querySelector('#open-history').addEventListener('click', async () => {
+  projectMenu.open = false; historyDialog.showModal(); historyTasks.textContent = 'Loading…'; historyDetail.replaceChildren();
+  try { const data = await taskRequest('/api/history'); recordedTasks = data.tasks; selectedHistoryTask = null; renderHistory(); }
+  catch (error) { historyTasks.textContent = error.message; }
+});
+document.querySelector('#close-history').addEventListener('click', () => requestDialogClose(historyDialog));
+historySearch.addEventListener('input', renderHistory); historyRoles.addEventListener('change', renderHistory);
+
 const form = document.querySelector('#form'), input = document.querySelector('#message');
 const history = document.querySelector('#history'), status = document.querySelector('#status');
+const olderStatus = document.querySelector('#older-status');
+const messageSearch = document.querySelector('#message-search'), messageSearchWrap = document.querySelector('#message-search-wrap');
 const send = document.querySelector('#send'), scroll = document.querySelector('#scroll');
-let busy = false, sending = false, last = '';
+const stopChat = document.querySelector('#stop-chat'), stopRole = document.querySelector('#stop-role');
+const pauseRole = document.querySelector('#pause-role'), recipient = document.querySelector('#recipient');
+const independentRecipient = recipient.querySelector('[value="independent_reviewer"]');
+const pauseRoleDialog = document.querySelector('#pause-role-dialog'), pauseRoleText = document.querySelector('#pause-role-text');
+const resumeChatQueue = document.querySelector('#resume-chat-queue');
+let busy = false, sending = false, stoppingChat = false, stopError = '', last = '', projectOpen = false;
+let lastChatState = null;
+let chatMessages = [], loadedMessageStart = 0, loadedMessageEnd = 0;
+let chatMessagesLoaded = false, loadedOlderMessages = false, loadingOlderMessages = false, refreshInFlight = false, olderLoadError = '';
+let olderLoadArmed = true;
+let activeSearchQuery = '', searchResults = null, searchMatchCount = 0, searchError = '', searchTimer = null, searchRequest = 0;
+const chatViewMenu = document.querySelector('#chat-view-menu');
+let selectedChatView = 'mixed';
+try {
+  const savedView = localStorage.getItem('orchestrator-chat-view');
+  if (['mixed', 'conversation', 'workflow'].includes(savedView)) selectedChatView = savedView;
+  else if (localStorage.getItem('orchestrator-show-conversation') === 'false') selectedChatView = 'workflow';
+} catch (_) {}
+const chatViewModes = {mixed: 'All messages', workflow: 'Orchestrator messages', conversation: 'Communicator messages'};
+function updateChatViewButton() {
+  const label = chatViewModes[selectedChatView];
+  const summary = chatViewMenu.querySelector('summary');
+  summary.querySelector('span').textContent = label;
+  summary.setAttribute('aria-label', 'Message view: ' + label);
+  chatViewMenu.querySelectorAll('[data-chat-view]').forEach(button =>
+    button.setAttribute('aria-pressed', String(button.dataset.chatView === selectedChatView)));
+}
+updateChatViewButton();
+chatViewMenu.querySelectorAll('[data-chat-view]').forEach(button => button.addEventListener('click', () => {
+  selectedChatView = button.dataset.chatView;
+  updateChatViewButton(); chatViewMenu.open = false;
+  try { localStorage.setItem('orchestrator-chat-view', selectedChatView); } catch (_) {}
+  if (messageSearch.value.trim()) scheduleMessageSearch(0);
+  else if (lastChatState) render(lastChatState);
+}));
+document.addEventListener('click', event => { if (chatViewMenu.open && !chatViewMenu.contains(event.target)) chatViewMenu.open = false; });
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && chatViewMenu.open) { chatViewMenu.open = false; chatViewMenu.querySelector('summary').focus(); }
+});
+const overview = document.querySelector('#overview'), overviewStatus = document.querySelector('#overview-status');
+const projectList = document.querySelector('#project-list'), projectLabel = document.querySelector('#project-label');
+const footer = document.querySelector('footer'), headerActions = document.querySelectorAll('#open-tasks, .menu, #chat-view-menu');
+async function showOverview() {
+  projectOpen = false; overview.hidden = false; history.hidden = true; footer.hidden = true;
+  clearTimeout(searchTimer); searchRequest++;
+  messageSearchWrap.hidden = true; olderStatus.hidden = true;
+  headerActions.forEach(element => element.hidden = true); projectLabel.textContent = 'Projects';
+  overviewStatus.textContent = ''; projectList.replaceChildren();
+  try {
+    const data = await taskRequest('/api/projects');
+    if (!data.projects.length) projectList.textContent = 'No projects yet.';
+    for (const project of data.projects) {
+      const card = document.createElement('div'); card.className = 'project-card';
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'project-open';
+      const path = project.project_dir, name = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
+      button.textContent = name;
+      const detail = document.createElement('span'); detail.textContent = path; button.append(detail);
+      button.addEventListener('click', () => openProject(path));
+      const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'project-remove';
+      remove.setAttribute('aria-label', 'Remove ' + name + ' from projects'); remove.title = 'Remove from projects';
+      remove.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
+      remove.addEventListener('click', async () => {
+        remove.disabled = true;
+        try { await postSettings('/api/remove-project', {project_dir: path}); await showOverview(); }
+        catch (error) { overviewStatus.textContent = error.message; remove.disabled = false; }
+      });
+      card.append(button, remove); projectList.append(card);
+    }
+  } catch (error) { overviewStatus.textContent = error.message; }
+}
+async function openProject(path) {
+  overviewStatus.textContent = '';
+  try {
+    const data = await postSettings('/api/open-project', {project_dir: path});
+    await showProject(data.project_dir);
+  } catch (error) { overviewStatus.textContent = error.message; }
+}
+async function showProject(path) {
+  last = ''; chatMessages = []; loadedMessageStart = loadedMessageEnd = 0;
+  chatMessagesLoaded = loadedOlderMessages = loadingOlderMessages = false;
+  olderLoadError = ''; olderLoadArmed = true;
+  clearTimeout(searchTimer); searchRequest++; activeSearchQuery = ''; searchResults = null; searchMatchCount = 0; searchError = '';
+  messageSearch.value = ''; messageSearchWrap.hidden = false;
+  input.value = ''; projectLabel.textContent = path;
+  overview.hidden = true; history.hidden = false; footer.hidden = false;
+  headerActions.forEach(element => element.hidden = false); projectOpen = true; await refresh();
+}
+async function startup() {
+  try {
+    const data = await taskRequest('/api/projects');
+    if (data.open_current) { await showProject(data.current); return; }
+  } catch (error) { /* The overview displays connection errors. */ }
+  await showOverview();
+}
+document.querySelector('#open-overview').addEventListener('click', () => { projectMenu.open = false; showOverview(); });
+document.querySelector('#project-form').addEventListener('submit', event => { event.preventDefault(); openProject(document.querySelector('#project-path').value); });
 function copyButton(label, getText) {
   const button = document.createElement('button');
   button.type = 'button'; button.className = 'copy-button';
@@ -606,12 +993,15 @@ function copyButton(label, getText) {
 let snippet = null;
 const commandTemplates = {
   resume: {text: '/resume', fields: []},
+  catchup: {text: '/catchup # ', fields: [{after: '#', optional: true}]},
   'resume-role': {text: '/resume @ # ', fields: [{after: '@'}, {after: '#', optional: true}]},
   start: {text: '/start @ # ', fields: [{after: '@'}, {after: '#', optional: true}, {end: true}]},
   message: {text: '/message @ ', fields: [{after: '@'}, {end: true}]},
   messages: {text: '/messages', fields: []},
+  delete: {text: '/delete ID', fields: [{after: '/delete ', length: 2}]},
+  edit: {text: '/edit ID text', fields: [{after: '/edit ', length: 2}, {after: '/edit ID ', length: 4}]},
   resetlimit: {text: '/resetlimit ', fields: [{end: true}]},
-  recentlimit: {text: '/recentlimit latest', fields: []}
+  'resetlimit-latest': {text: '/resetlimit latest', fields: []}
 };
 function insertTemplate(name) {
   const template = commandTemplates[name];
@@ -619,16 +1009,16 @@ function insertTemplate(name) {
   const separator = input.value && !input.value.endsWith('\n') ? '\n' : '';
   const base = input.value.length + separator.length;
   input.value += separator + template.text;
-  send.disabled = sending || (busy && !isCommand(input.value));
+  send.disabled = sending;
   const fields = template.fields.map(field => {
-    const pos = base + (field.end ? template.text.length : template.text.indexOf(field.after) + 1);
-    return {start: pos, end: pos, optional: !!field.optional};
+    const pos = base + (field.end ? template.text.length : template.text.indexOf(field.after) + field.after.length);
+    return {start: pos, end: pos + (field.length || 0), optional: !!field.optional};
   });
   snippet = fields.length ? {fields, active: 0, previous: input.value} : null;
   document.querySelector('.menu').open = false;
   input.focus();
   const pos = fields.length ? fields[0].start : input.value.length;
-  input.setSelectionRange(pos, pos);
+  input.setSelectionRange(pos, fields.length ? fields[0].end : pos);
 }
 document.querySelectorAll('[data-template]').forEach(item => {
   item.addEventListener('dblclick', () => insertTemplate(item.dataset.template));
@@ -673,23 +1063,79 @@ function nextTemplateField(event) {
   }
   return true;
 }
+function visibleChatMessages(messages, mode) {
+  if (mode === 'mixed') return messages;
+  return messages.filter(message => {
+    const conversation = message.role === 'communicator' ||
+      (message.role === 'user' && message.channel !== 'workflow' && !message.text.trimStart().startsWith('/'));
+    return mode === 'conversation' ? conversation : !conversation;
+  });
+}
+function chatMessageLabel(message) {
+  if (message.role === 'user' && message.channel === 'workflow') return 'Communicator on your behalf';
+  return ({user: 'You', error: 'Error', system: 'Workflow', assistant: 'Coordinator', communicator: 'Communicator', coordinator: 'Coordinator', worker: 'Worker', working_reviewer: 'Reviewer', independent_reviewer: 'Independent reviewer', decision_maker: 'Decision maker'})[message.role] || message.role;
+}
+function formatMessageTimestamp(value) {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = part => String(part).padStart(2, '0');
+  return pad(date.getHours()) + ':' + pad(date.getMinutes());
+}
+function syncQueuedMessages(indexes) {
+  const queued = new Set(indexes || []);
+  chatMessages.forEach((message, offset) => {
+    if (queued.has(loadedMessageStart + offset)) message.queued = true;
+    else delete message.queued;
+  });
+}
+function chatStateWithLoadedMessages(state) {
+  return {...state, messages: chatMessages, message_start: loadedMessageStart,
+    total_messages: loadedMessageEnd, has_older_messages: loadedMessageStart > 0};
+}
 function render(state) {
-  const next = JSON.stringify([state.messages, state.busy, state.workflow_running, state.task, state.role]);
+  lastChatState = state;
+  olderStatus.hidden = !state.has_older_messages || Boolean(activeSearchQuery || messageSearch.value.trim());
+  olderStatus.textContent = loadingOlderMessages ? 'Loading older messages…' : olderLoadError || 'Scroll up to load 50 older messages';
+  const next = JSON.stringify([state.messages, state.total_messages, state.busy, state.workflow_running, state.task, state.role,
+    selectedChatView, activeSearchQuery, searchResults === null ? null : searchResults.length, searchMatchCount, searchError]);
   if (next !== last) {
     const follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
     history.replaceChildren();
-    if (!state.messages.length) { const empty = document.createElement('p'); empty.className = 'empty'; empty.textContent = 'Start a conversation with the Communicator.'; history.append(empty); }
+    const visible = activeSearchQuery ? (searchResults || []) : visibleChatMessages(state.messages, selectedChatView);
+    if (activeSearchQuery) {
+      const summary = document.createElement('p'); summary.className = 'search-summary';
+      summary.textContent = searchError || (searchResults === null ? 'Searching…' : `${searchMatchCount} ${searchMatchCount === 1 ? 'message' : 'messages'} match “${activeSearchQuery}”`);
+      history.append(summary);
+    }
+    if (!visible.length && !(activeSearchQuery && searchResults === null)) {
+      const empty = document.createElement('p'); empty.className = 'empty';
+      empty.textContent = activeSearchQuery ? (searchError ? 'Search could not be completed.' : 'No matching messages.') :
+        (state.messages.length ? 'No messages in this view.' : 'Start a conversation with the Communicator.');
+      history.append(empty);
+    }
     const turns = [];
-    for (const message of state.messages) {
+    for (const message of visible) {
       const previous = turns[turns.length - 1];
-      if (!['user', 'system', 'error'].includes(message.role) && previous && previous.role === message.role) previous.blocks.push(message.text);
-      else turns.push({role: message.role, blocks: [message.text]});
+      if (!['user', 'system', 'error'].includes(message.role) && previous && previous.role === message.role) {
+        previous.blocks.push(message.text);
+        previous.timestamp = message.timestamp || previous.timestamp;
+      }
+      else turns.push({role: message.role, channel: message.channel, blocks: [message.text], queued: message.queued, timestamp: message.timestamp});
     }
     for (const message of turns) {
       const turn = document.createElement('section'); turn.className = 'turn ' + message.role;
-      const label = document.createElement('div'); label.className = 'label'; label.textContent = ({user: 'You', error: 'Error', system: 'Workflow', assistant: 'Coordinator', communicator: 'Communicator', coordinator: 'Coordinator', worker: 'Worker', working_reviewer: 'Reviewer', independent_reviewer: 'Independent reviewer'})[message.role] || message.role;
+      const label = document.createElement('div'); label.className = 'label'; label.textContent = chatMessageLabel(message);
+      if (message.queued) label.textContent += ' · queued';
       const heading = document.createElement('div'); heading.className = 'turn-heading';
-      heading.append(label, copyButton('Copy message as Markdown', () => message.blocks.join('\n\n')));
+      const tools = document.createElement('div'); tools.className = 'turn-tools';
+      tools.append(copyButton('Copy message as Markdown', () => message.blocks.join('\n\n')));
+      const formattedTimestamp = formatMessageTimestamp(message.timestamp);
+      if (formattedTimestamp) {
+        const timestamp = document.createElement('time');
+        timestamp.className = 'turn-timestamp'; timestamp.dateTime = message.timestamp; timestamp.textContent = formattedTimestamp;
+        tools.append(timestamp);
+      }
+      heading.append(label, tools);
       const text = document.createElement('div'); text.className = 'text';
       for (const content of message.blocks) {
         const block = document.createElement('div'); block.className = 'text-block';
@@ -703,8 +1149,8 @@ function render(state) {
       turn.append(heading, text); history.append(turn);
     }
     const activities = [];
-    if (state.busy) activities.push('Communicator is responding…');
-    if (state.workflow_running) activities.push(state.role ? state.role.replaceAll('_', ' ') + ' is working…' : 'Workflow is running…');
+    if (state.busy && selectedChatView !== 'workflow') activities.push('Communicator is responding…');
+    if (state.workflow_running && selectedChatView !== 'conversation') activities.push(state.role ? state.role.replaceAll('_', ' ') + ' is working…' : 'Workflow is running…');
     for (const label of activities) {
       const activity = document.createElement('div'); activity.className = 'activity'; activity.setAttribute('role', 'status');
       const spinner = document.createElement('span'); spinner.className = 'spinner'; spinner.setAttribute('aria-hidden', 'true');
@@ -713,36 +1159,167 @@ function render(state) {
     last = next; if (follow) scroll.scrollTop = scroll.scrollHeight;
   }
   busy = state.busy;
-  send.disabled = sending || (busy && !isCommand(input.value));
-  status.textContent = state.workflow_running ? 'Use /message @role to send guidance directly' : 'Enter to send · Shift+Enter for a new line';
+  independentRecipient.disabled = state.independent_reviewer_enabled === false;
+  if (independentRecipient.disabled && recipient.value === 'independent_reviewer') recipient.value = 'communicator';
+  const role = recipient.value, communicator = role === 'communicator';
+  const roleName = role === 'working_reviewer' ? 'reviewer' : role.replaceAll('_', ' ');
+  input.placeholder = 'Write a message to ' + (communicator ? 'Communicator' : roleName) + '…';
+  input.setAttribute('aria-label', 'Message to ' + roleName);
+  send.hidden = communicator && state.busy; send.disabled = sending;
+  stopChat.hidden = !communicator || !state.busy; stopChat.disabled = stoppingChat || state.chat_cancellable === false;
+  pauseRole.hidden = stopRole.hidden = communicator;
+  pauseRole.title = pauseRole.ariaLabel = 'Pause after ' + roleName;
+  const activeRole = state.workflow_cancellable_role;
+  const activeRoleName = activeRole === 'working_reviewer' ? 'reviewer' : activeRole?.replaceAll('_', ' ');
+  stopRole.title = stopRole.ariaLabel = activeRoleName ? 'Interrupt ' + activeRoleName : 'No role can be interrupted right now';
+  stopRole.disabled = !activeRole;
+  resumeChatQueue.hidden = !communicator || state.busy || !state.queued_messages;
+  status.textContent = stopError || (state.pause_after_role ? 'Will pause after ' + (state.pause_after_role === 'working_reviewer' ? 'reviewer' : state.pause_after_role.replaceAll('_', ' ')) : state.pause_after_task ? 'Will pause after the current task finishes' : communicator && state.busy && state.chat_cancellable === false ? 'Finishing the current response…' : communicator && state.busy ? 'Press Enter to queue a follow-up' : state.workflow_running ? 'Use /message @role to send guidance directly' : 'Enter to send · Shift+Enter for a new line');
 }
+function scheduleMessageSearch(delay = 1000) {
+  clearTimeout(searchTimer);
+  const query = messageSearch.value.trim();
+  const request = ++searchRequest;
+  searchTimer = setTimeout(async () => {
+    if (!query) {
+      activeSearchQuery = ''; searchResults = null; searchMatchCount = 0; searchError = '';
+      last = ''; if (lastChatState) render(lastChatState);
+      return;
+    }
+    activeSearchQuery = query; searchResults = null; searchMatchCount = 0; searchError = '';
+    last = ''; if (lastChatState) render(lastChatState);
+    const params = new URLSearchParams({q: query, view: selectedChatView});
+    try {
+      const response = await fetch('/api/search-messages?' + params.toString());
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Search could not be completed.');
+      if (request !== searchRequest) return;
+      searchResults = data.messages; searchMatchCount = data.total_matches;
+    } catch (error) {
+      if (request !== searchRequest) return;
+      searchResults = []; searchError = error.message;
+    }
+    last = ''; if (lastChatState) render(lastChatState);
+  }, delay);
+}
+async function loadOlderMessages() {
+  if (!projectOpen || !chatMessagesLoaded || !loadedMessageStart || loadingOlderMessages || activeSearchQuery || messageSearch.value.trim()) return;
+  loadingOlderMessages = true;
+  loadedOlderMessages = true;
+  olderLoadError = '';
+  render(lastChatState || chatStateWithLoadedMessages({}));
+  try {
+    const response = await fetch('/api/state?before=' + loadedMessageStart);
+    if (!response.ok) throw new Error('Could not load older messages. Scroll up to retry.');
+    const data = await response.json();
+    const previousHeight = scroll.scrollHeight;
+    chatMessages = data.messages.concat(chatMessages);
+    loadedMessageStart = data.message_start;
+    loadedOlderMessages = true;
+    syncQueuedMessages(data.queued_message_indexes);
+    render(chatStateWithLoadedMessages(data));
+    scroll.scrollTop += scroll.scrollHeight - previousHeight;
+  } catch (error) {
+    olderLoadError = error.message;
+  } finally {
+    loadingOlderMessages = false;
+    if (lastChatState) render(lastChatState);
+  }
+}
+scroll.addEventListener('scroll', () => {
+  if (scroll.scrollTop > 40) { olderLoadArmed = true; return; }
+  if (olderLoadArmed) { olderLoadArmed = false; loadOlderMessages(); }
+});
+scroll.addEventListener('wheel', event => {
+  if (event.deltaY > 0 && scroll.scrollTop <= 40) olderLoadArmed = true;
+  if (event.deltaY < 0 && scroll.scrollTop <= 40 && olderLoadArmed) { olderLoadArmed = false; loadOlderMessages(); }
+});
+recipient.addEventListener('change', () => { stopError = ''; if (lastChatState) render(lastChatState); });
+messageSearch.addEventListener('input', () => scheduleMessageSearch());
 function isCommand(text) { return text.trimStart().startsWith('/'); }
-input.addEventListener('input', () => { send.disabled = sending || (busy && !isCommand(input.value)); });
+input.addEventListener('input', () => { send.disabled = sending; if (stopError) { stopError = ''; if (lastChatState) render(lastChatState); } });
 async function refresh() {
-  try { const response = await fetch('/api/state'); if (!response.ok) throw new Error(); render(await response.json()); }
+  if (!projectOpen || refreshInFlight) return;
+  refreshInFlight = true;
+  try {
+    const query = chatMessagesLoaded ? '?after=' + loadedMessageEnd : '';
+    const response = await fetch('/api/state' + query); if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (!chatMessagesLoaded) {
+      chatMessages = data.messages;
+      loadedMessageStart = data.message_start;
+      loadedMessageEnd = data.total_messages;
+      chatMessagesLoaded = true;
+    } else {
+      const offset = Math.max(0, loadedMessageEnd - data.message_start);
+      chatMessages.push(...data.messages.slice(offset));
+      loadedMessageEnd = data.total_messages;
+      if (!loadedOlderMessages && chatMessages.length > 200) {
+        const trim = chatMessages.length - 200;
+        chatMessages.splice(0, trim);
+        loadedMessageStart += trim;
+      }
+    }
+    syncQueuedMessages(data.queued_message_indexes);
+    render(chatStateWithLoadedMessages(data));
+  }
   catch { status.textContent = 'Connection lost. Retrying…'; send.disabled = true; }
+  finally { refreshInFlight = false; }
 }
 async function sendText(text) {
   const command = isCommand(text);
-  if (!text.trim() || sending || (busy && !command)) return false;
+  if (!text.trim() || sending) return false;
   sending = true; send.disabled = true; status.textContent = 'Sending…';
   try {
     const response = await fetch(command ? '/api/command' : '/api/messages', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Chat-Token': token}, body: JSON.stringify(command ? {command: text} : {message: text})});
     const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Could not send message.');
     await refresh(); return true;
   } catch (error) { status.textContent = error.message; return false; }
-  finally { sending = false; send.disabled = busy && !isCommand(input.value); }
+  finally { sending = false; send.disabled = false; }
 }
 form.addEventListener('submit', async event => {
   event.preventDefault(); const text = input.value;
-  if (await sendText(text) && input.value === text) { input.value = ''; snippet = null; send.disabled = busy; }
+  const outgoing = recipient.value === 'communicator' || isCommand(text) ? text : '/message @' + recipient.value + ' ' + text;
+  if (text.trim() && await sendText(outgoing) && input.value === text) { input.value = ''; snippet = null; send.disabled = false; }
+});
+resumeChatQueue.addEventListener('click', async () => {
+  resumeChatQueue.disabled = true;
+  try { await postSettings('/api/resume-chat-queue', {}); await refresh(); }
+  catch (error) { status.textContent = error.message; }
+  finally { resumeChatQueue.disabled = false; }
+});
+pauseRole.addEventListener('click', async () => {
+  const role = recipient.value;
+  pauseRole.disabled = true;
+  try {
+    await postSettings('/api/pause-after-role', {role}); await refresh();
+    pauseRoleText.textContent = 'The process will be paused once the ' + (role === 'working_reviewer' ? 'reviewer' : role.replaceAll('_', ' ')) + ' has done its work.';
+    pauseRoleDialog.showModal();
+  } catch (error) { status.textContent = error.message; }
+  finally { pauseRole.disabled = false; }
+});
+document.querySelector('#close-pause-role').addEventListener('click', () => pauseRoleDialog.close());
+stopRole.addEventListener('click', async () => {
+  const role = lastChatState?.workflow_cancellable_role;
+  if (!role) return;
+  stopRole.disabled = true;
+  try { await postSettings('/api/stop-role', {role}); await refresh(); }
+  catch (error) { status.textContent = error.message; }
+  finally { if (lastChatState) render(lastChatState); }
+});
+stopChat.addEventListener('click', async () => {
+  if (stoppingChat) return;
+  stoppingChat = true; stopChat.disabled = true; stopError = '';
+  try { await postSettings('/api/stop-chat', {}); await refresh(); }
+  catch (error) { stopError = error.httpStatus === 404 ? 'Restart the orchestrator to enable Interrupt.' : error.message; status.textContent = stopError; }
+  finally { stoppingChat = false; stopChat.disabled = false; }
 });
 document.querySelectorAll('[data-command]').forEach(button => button.addEventListener('click', () => {
   document.querySelector('.menu').open = false;
   sendText(button.dataset.command);
 }));
 input.addEventListener('keydown', event => { if (nextTemplateField(event)) return; if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); } });
-refresh(); setInterval(refresh, 500);
+startup(); setInterval(refresh, 500);
 </script>
 </body>
 </html>

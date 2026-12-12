@@ -4,7 +4,7 @@ Run a sequence of coding tasks with Codex. A worker implements each task, a work
 
 ## Setup
 
-Install Python 3.11 or newer and the Codex CLI, and sign in to Codex. Copy `agent_orchestrator_config.json` from this directory into the project directory, then edit the copy for your project. The project directory is where the agents work.
+Install Python 3.11 or newer and the Codex CLI, and sign in to Codex. Copy `agent_orch_config.json` from this directory into the project orchestrator root, then edit the copy for your project. The project directory is where the agents work.
 
 ## Plan and scan tasks
 
@@ -19,7 +19,7 @@ tasks/
 
 Use unique numbers in the intended initial order. IDs can also have a letter prefix, such as `a026-add-logging.md`. Each task should state the goal, required work, acceptance criteria, relevant project files or documents, and any prerequisites so that a worker and reviewers can act on it independently. Review the plan before letting agents implement it.
 
-Set `project_dir` and `task_dir` in the project?s `agent_orchestrator_config.json`, then scan the task directory from this orchestrator directory:
+Set `project_dir` and `task_dir` in the project?s `agent_orch_config.json`, then scan the task directory from this orchestrator directory:
 
 ```powershell
 python agent_orchestrator.py --project-dir C:\path\to\project --status
@@ -39,11 +39,16 @@ python agent_orchestrator.py run --project-dir C:\path\to\project --max-tasks 1
 python agent_orchestrator.py resume 026 --project-dir C:\path\to\project
 ```
 
+To open the GUI without arguments, run `open_gui.bat` on Windows or `bash open_gui.sh` on Linux. The launcher starts the server and opens the project overview in your browser; keep its terminal open while using the GUI.
+
+The browser interface opens to a project overview unless `--project-dir` is supplied, in which case it opens that project directly. Select a remembered project or enter another project directory. Projects are remembered as you open them in the browser; the list is stored locally in the orchestrator’s gitignored `.orchestrator-history/projects.json`. Projects used before this feature need to be opened once to appear. Use the bin icon to remove a project from the overview; its files and history stay in place. Choose Projects from the three-dot menu to return to the overview. Keep one browser tab per orchestrator instance: the selected project is shared by its tabs.
+
 The browser interface is the default. Use `cli` for the interactive shell (`console` is an alias). Use `--status` to scan and display the task list, `run` to process the queue, and `resume TASK` to recover a specific task. `--max-tasks 1` limits a run to one completed task. Recover a running or stopped task before continuing the queue.
 
 | Argument | Meaning |
 | --- | --- |
-| `--config PATH` | Select a configuration file. Default: `agent_orchestrator_config.json` in `project_dir` (or the current directory when no project is specified). |
+| `--config PATH` | Select a configuration file. Defaults to the agent_orch_config.json file in the orchestrator root. |
+| `--orchestrator-root PATH` | Directory for orchestrator files. Defaults to `.agent_orch` under the project root. Relative paths resolve against the project root. |
 | `--project-dir PATH` | Override the project working directory. |
 | `--task-dir PATH` | Override the task directory. |
 | `--orch-history-dir PATH` | Override the history directory. |
@@ -60,7 +65,7 @@ The browser interface is the default. Use `cli` for the interactive shell (`cons
 
 In dependency mode, add a `depends` array of direct prerequisite IDs to each task in `tasks.json`. For example, `"depends": ["026", "027"]` on task `025` means both tasks must finish before `025` can run by default. A missing or empty array means there are no prerequisites. The runner rejects unknown IDs, duplicates, and cycles. It uses the saved sort order to choose among ready tasks. Combine `--allow-partial-dependencies` with `--skip-partial` to run unstarted tasks whose prerequisites are finished or partial. The partial tasks retain their status and remaining-work notes. Set `"schedule": "dependencies"` in the migration's config to apply dependency mode to runs and explicit resumes.
 
-The path options also accept underscore spellings, for example `--project_dir`. Paths in the config or on the command line can be absolute. A relative `project_dir` is resolved from the current terminal directory; relative task and history directories are resolved from the project directory. If omitted, `project_dir` is the current directory, `task_dir` is `project_dir/tasks`, and `orch_history_dir` is `project_dir/.orchestrator-history`. The supplied file is a template; set task_dir when your tasks are elsewhere.
+The path options also accept underscore spellings, for example `--project_dir`. Paths in the config or on the command line can be absolute. A relative `project_dir` is resolved from the current terminal directory; relative task, history, completion, and prompt paths are resolved from the orchestrator root. If omitted, `project_dir` is the current directory, `task_dir` is `orchestrator_root/agent_orch_tasks`, and `orch_history_dir` is `orchestrator_root/.agent_orch_history`. The supplied file is a template; set task_dir when your tasks are elsewhere.
 
 By default the runner saves the resolved project, task, history, and completion-file paths in the selected config file. Set `portable_config` to true to retain portable paths and apply CLI overrides for the current invocation only. To return to the setup, specify its project directory or pass its config file with `--config`. Command-line path overrides take precedence and are saved to that config file.
 
@@ -68,7 +73,9 @@ By default the runner saves the resolved project, task, history, and completion-
 
 The orchestrator reads `agent_orchestrator_global_config.json` beside its own script for global defaults. A project setting takes precedence. If either setting is absent, the independent reviewer defaults to `workspace-write`, which permits test fixtures and also permits project writes. Its review instructions still prohibit modifying implementation files. Set `independent_reviewer_sandbox` to `read-only` for stricter filesystem isolation. The coordinator uses `workspace-write` so its MCP tools can update tasks and history; its instructions prohibit editing implementation files, but the sandbox permits writes in the project workspace and the configured task and history directories. Existing sessions receive the selected sandbox setting when resumed.
 
-Use the supplied `agent_orchestrator_config.json` as a starting point. Its fields are:
+Open **Config…** in the three-dot menu to edit project execution, review limits, session, path, and tool settings. Automatic commit changes take effect immediately, including for the current task. For a task without a clean start, the runner can record a clean working-tree checkpoint when automatic commits are enabled or the task resumes. Pause active work before saving other settings, then restart the orchestrator to apply them. Path changes do not move existing data. Agent intelligence, workflow mode, and instructions have their own menu entries. Some changes to an unfinished task’s configuration require restoring its original settings before it can resume.
+
+Use the supplied `agent_orch_config.json` as a starting point. Its fields are:
 
 | Field | Purpose |
 | --- | --- |
@@ -77,24 +84,29 @@ Use the supplied `agent_orchestrator_config.json` as a starting point. Its field
 | `tool_commands_by_platform` | Optional per-platform tool command overrides keyed by `windows`, `wsl`, `linux`, or `macos`; the current Python environment determines the platform. |
 | `portable_config` | When true, leave the project config file unchanged when running, keeping relative paths and per-platform settings portable. CLI path overrides apply only to that invocation. |
 | `review_python` | Compatibility setting for reviewer Python when `tool_commands.python` is absent. |
+| `independent_reviewer_enabled` | Optional boolean, default `true`. Set to `false` to use the working reviewer for the final review and required tests. |
 | `independent_reviewer_sandbox` | `workspace-write` (default) or `read-only`. Project configuration overrides the orchestrator's global setting. Changes apply on resume. |
 | `schedule` | `fixed` (default) follows saved queue order. `dependencies` selects tasks whose direct prerequisites are finished. |
 | `roles` | Model and `reasoning_effort` for `worker`, `working_reviewer`, `independent_reviewer`, `coordinator`, and optionally `communicator`. The Communicator inherits the Coordinator settings when omitted. |
 | `workflow_mode` | `rigorous` (default), `review_only`, `tests_only`, or `implement_only`. |
 | `initial_rework_by` | `worker` or `working_reviewer`: who addresses the working reviewer's initial findings. |
-| `max_worker_loops` | Maximum correction cycles after the working review. |
+| `max_worker_loops` | Limit for unfinished-implementation continuations and reviewer correction cycles. |
+| `max_worker_handoffs` | Maximum ordinary working-review handoffs to the worker before the reviewer fixes remaining findings. Defaults to `max_worker_loops`. |
 | `max_reviewer_loops` | Maximum correction cycles after independent review. |
 | `tasks_per_session` | Number of completed tasks before role sessions rotate when task groups are not configured. |
 | `task_group_sessions` | Optional groups such as `[["026", "027"], ["028"]]`; tasks in each group share role sessions. Every unfinished task must be assigned when groups are used. |
-| `auto_commit` | `false` by default. When true, the runner requires a clean working tree before a new task, commits the completion record and changes after independent approval. |
+| `auto_commit` | `false` by default. When true, the runner requires a clean working tree before a new task, commits changes when the selected mode finishes and notes any pending review or tests in the commit message. The completion record is written only after all required checks pass. |
+| `auto_decide` | `false` by default. When enabled, the decision maker chooses a default and may propose tasks and dependencies. The coordinator applies the plan, required prerequisites run, and the requesting role resumes. Configure it under **Workflow mode…**. |
 
 Task IDs in groups use the filename prefix, without an added `T`. The coordinator keeps a separate session for the task directory. If that session fails, the runner records the failure and tries one replacement.
 
 ### Agent instructions
 
-Open **Actions → Agent instructions…** to edit guidance for workflow phases and chat roles. The editor saves to agent_prompts.json in the project directory by default. Set "agent_prompts_file" in your project configuration to use a different JSON file, relative to project_dir or absolute. In the file, "phases" maps implement, worker_fix, working_review, reviewer_fix, independent_review, and coordinator to instruction strings. "chat" maps worker, working_reviewer, independent_reviewer, and coordinator to instructions for chat. Omit entries to use built-in defaults. Changes take effect on the next phase or chat turn. Project requirements still govern required verification, and the runner keeps its response formats and decision rules.
+Open **Actions → Agent instructions…** to edit guidance for workflow phases and chat roles. The editor saves to agent_orch_prompts.json in the orchestrator root by default. Set "agent_prompts_file" in your project configuration to use a different JSON file, relative to orchestrator_root or absolute. In the file, "phases" maps implement, worker_fix, working_review, reviewer_fix, independent_review, and coordinator to instruction strings. "chat" maps worker, working_reviewer, independent_reviewer, and coordinator to instructions for chat. Omit entries to use built-in defaults. Changes take effect on the next phase or chat turn. These are editable guidance, not the entire assembled request. The editor previews the standard assembled request, including placeholders for task-specific context. Project requirements still govern required verification, and the runner keeps its response formats and decision rules. Before a working review, the reviewer can return a worker’s explicitly unfinished implementation to the worker without starting review or tests; the existing review cycle limit still applies.
 
 In the web interface, choose **Actions → Reset roles…**, select one or more roles, and confirm with **OK**. Each selected role starts a fresh session on its next call. The reset keeps the transcript, task progress, and review records. Recover interrupted calls before resetting their role.
+
+Choose **History…** from the three-dot menu to browse each task’s recorded agent requests and responses in order. Filter by one or more roles and search task names or communication text.
 
 Sort tasks by their latest saved workflow attempt or by task number. Tasks without activity appear after tasks with recorded activity in date order.
 
@@ -127,7 +139,11 @@ The completion record defaults to `task_dir/_completed.md`, containing one compl
 
 Each role starts a session on its first call and resumes it on subsequent calls. Sessions are scoped to the task directory; the independent reviewer uses its configured sandbox. Without task groups, role sessions rotate after `tasks_per_session` completed tasks. With `task_group_sessions`, each group has its own sessions, which do not rotate at that interval. Changing group membership creates a new set of sessions. Groups select sessions, not execution order. Task IDs are case-insensitive, leading zeroes are ignored, and each ID may occur only once in the groups.
 
-The initial implementation and review do not count as correction cycles. `max_worker_loops` limits cycles after the working review, including corrections by the working reviewer when `initial_rework_by` is `working_reviewer`; `max_reviewer_loops` limits cycles after independent review. Each agent must return a status and explanation. A malformed response gets one formatting retry in the same session.
+The decision maker has a separate session for each task, reused for all decisions on that task. Its model and reasoning settings default to the coordinator's and can be configured under **Agent intelligence…**. Decision calls and results are retained in task history. The coordinator records new tasks and dependencies using its queue tools. If a prerequisite or decision cannot be completed, the workflow retains its checkpoint for recovery.
+
+Prerequisites run under the selected workflow mode. If automatic commits are enabled, starting a new prerequisite still requires a clean working tree; uncommitted work from the blocked task must be resolved before the prerequisite can start. Implement and test cannot start a new implementation task.
+
+In **Workflow mode…**, select “Reviewer fixes directly” to have the working reviewer address findings. Otherwise, set the maximum number of review handoffs to the worker; after that, the working reviewer fixes remaining findings. A worker’s explicitly unfinished implementation may still be returned to the worker before review, subject to `max_worker_loops`. `max_worker_loops` also limits additional reviewer correction cycles; `max_reviewer_loops` limits cycles after independent review. Each agent must return a status and explanation. A malformed response gets one formatting retry in the same session.
 
 ### Coordination and task order
 
@@ -145,11 +161,11 @@ The runner preserves `sort_key` values across scans and uses task IDs to break t
 
 ### History and recovery
 
-History is separated by task-directory hash beneath `orch_history_dir`. Changing the history directory starts a separate history and session registry. The repository's `.orchestrator-history` is ignored by Git; configure exclusions if needed for another location. `tasks.json` maps task IDs to filenames and records statuses such as `not_started`, `running`, `finished`, and `stopped`.
+History is separated by an MD5 hash of the task-directory path relative to the orchestrator root beneath `orch_history_dir`. Changing the history directory starts a separate history and session registry. The repository's `.orchestrator-history` is ignored by Git; configure exclusions if needed for another location. `tasks.json` maps task IDs to filenames and records statuses such as `not_started`, `running`, `finished`, and `stopped`.
 
 Only one runner can hold the lock for a task directory. Attempts record child process IDs, and recovery refuses to resume while the old process may still be alive; it does not kill unknown processes. A completed recorded attempt is applied without another agent call. An interrupted attempt with a saved session is resumed with an instruction to inspect existing work. If no matching session was captured, inspect the history manually. Resuming a stopped task retries its stopped phase and resets its review cycle counts.
 
-When `auto_commit` is enabled, avoid concurrent edits. The runner uses a task marker in the commit to avoid repeating a completed commit during recovery.
+When `auto_commit` is enabled, avoid concurrent edits. The runner records the selected mode and pending verification in each commit, including an empty commit when there are no file changes, and uses task and outcome markers to avoid repeating a commit during recovery.
 
 ### Verification
 
@@ -157,7 +173,7 @@ Run `python tests/verify_orchestrator_tools.py` for isolated coordinator inserti
 
 ### Local browser chat
 
-To set up a new project, run the command below against an existing project directory. Web startup creates a missing local `agent_orchestrator_config.json` and `tasks/` folder. It uses dependency scheduling for new configs and respects existing configuration files and task locations.
+To set up a new project, run the command below against an existing project directory. Web startup creates a missing configuration and task directory under `.agent_orch/`. It uses dependency scheduling for new configs and respects existing configuration files and task locations.
 
 ~~~powershell
 python ..\agent-orchestrator\agent_orchestrator.py web --project "C:\path\to\project"
@@ -165,17 +181,25 @@ python ..\agent-orchestrator\agent_orchestrator.py web --project "C:\path\to\pro
 
 Ask the Communicator to create a batch of tasks from your requirements. It can read [README_AGENT.md](README_AGENT.md) for the format and use the project task queue to save Markdown files and direct dependencies. An agent setting up tasks from a shell can follow the same guide.
 
-From the project directory, start `python ../agent-orchestrator/agent_orchestrator.py --config web/migration-plan/agent_orchestrator_config.json` (use your project config path). The server opens the local address in your default browser when possible, normally `http://127.0.0.1:8765/`. If it cannot open a browser, open the printed address manually. Use `--no-browser` to skip automatic opening. Use `--port 0` to choose an available port. Stop the server with Ctrl+C.
+From the project directory, start `python ../agent-orchestrator/agent_orchestrator.py` (use --orchestrator-root to select a custom location). The server opens the local address in your default browser when possible, normally `http://127.0.0.1:8765/`. If it cannot open a browser, open the printed address manually. Use `--no-browser` to skip automatic opening. Use `--port 0` to choose an available port. Stop the server with Ctrl+C.
 
-Ordinary web chat goes to the **Communicator**, including while the workflow runs. Its own session keeps conversation and handoff drafts out of the coordinator's workflow context. Ask it for task status, review findings, recorded decisions, or what another role reported. It can read the project's saved workflow records and cite the task and attempt. To act on a draft, say, “Forward this handoff to the worker and resume the work with the latest task.” The Communicator stages the request and the web workflow validates it after the response. When no task is specified for resume, it selects the running task, the most recently updated stopped task, or the next eligible task in that order. A combined request queues the handoff for that task and starts the recipient through the normal workflow. Recover an interrupted call before switching roles.
+Ordinary web chat goes to the **Communicator**, including while the workflow runs. When you ask it to make project changes, it can edit task descriptions or other project files and verify the requested work itself. If you also ask it to inform a workflow role, it should make the changes before staging the handoff; a handoff alone does not resume work. Its own session keeps conversation and handoff drafts out of the coordinator's workflow context. Ask it for task status, review findings, recorded decisions, or what another role reported. It can read the project's saved workflow records and cite the task and attempt. To act on a draft, say, “Forward this handoff to the worker and resume the work with the latest task.” The Communicator stages the request and the web workflow validates it after the response. When no task is specified for resume, it selects the running task, the most recently updated stopped task, or the next eligible task in that order. A combined request queues the handoff for that task and starts the recipient through the normal workflow. Recover an interrupted call before switching roles.
 
 Open **Tasks** to browse status, read review findings, and edit task Markdown or current workflow feedback. Open **Actions** for resume, pause, status, **Agent instructions…**, and **Reset roles…**. The Communicator is available in the instructions editor and the existing reset dialog. Double-click a command example to insert a template and press Tab to move between fields. Use `/resume` to recover the saved phase, `/resume @reviewer #008` to select a role and task, and `/message @worker text` to send guidance directly to a workflow role. Progress and handoff results appear in chat. Enter sends a message and Shift+Enter adds a line.
 
 **Actions → Agent intelligence…** changes each role's model and reasoning effort in the selected project config. A short ephemeral Codex call checks each changed model and effort combination. The editor saves the changes together after all checks pass and reports the role and error if a check fails. New agent calls use the saved settings.
 
-**Actions → Workflow mode…** selects what to do on the next task or resume. Rigorous implements, reviews, and tests. Review only implements and reviews the code without running tests. Tests only runs required tests on previously implemented tasks. Implementation only stops each task after implementation. The runner tracks pending review and tests independently, and moves a task to the completion record once both checks pass. Review only and Implementation only let dependent implementation proceed while verification is pending. Rigorous still requires complete prerequisites. Recover interrupted calls using the mode in which they started.
+**Actions → Workflow mode…** selects what to do on the next task or resume. Rigorous implements, reviews, and tests. Implement and review implements and reviews the code without running tests. Implement and test runs required tests on previously implemented tasks. Implementation only stops each task after implementation. The runner tracks pending review and tests independently, and moves a task to the completion record once both checks pass. Implement and review and Implementation only let dependent implementation proceed while verification is pending. Rigorous still requires complete prerequisites. Recover interrupted calls using the mode in which they started. Use the **Enable independent reviewer** checkbox to control the separate reviewer. With it disabled, the working reviewer handles the checks required by the selected mode.
 
-The transcript and chat call logs persist under the project's `.orchestrator-history/web-chat/` directory. Role session registries are stored under the configured orchestrator history directory. Chat renders Markdown with the bundled MIT-licensed markdown-it 15.0.3, with raw HTML and Markdown image loads disabled. The server listens on loopback and holds the normal runner lock for the task directory.
+In the chat composer, choose a recipient to queue guidance for that role. The pause button schedules a pause after the selected role finishes, including any queued guidance; selecting another role and pressing pause replaces the previous target. The interrupt button stops the currently active role when its agent call can be recovered, regardless of the selected recipient. A scheduled pause waits until its role runs, so choose a role included in the current workflow.
+
+The Communicator runs with workspace-write access. If its MCP tools are unavailable, it can invoke the local workflow bridge through the shell. The bridge stages explicitly requested handoffs and task plans for the orchestrator to validate and apply.
+
+The transcript and chat call logs persist under `.agent_orch_history/web-chat/` directory. Role session registries are stored under the configured orchestrator history directory. Chat renders Markdown with the bundled MIT-licensed markdown-it 15.0.3, with raw HTML and Markdown image loads disabled. The server listens on loopback and holds the normal runner lock for the task directory.
+
+Use /catchup to process checks for tasks that were already implemented when the command started. The selected workflow mode determines whether to review, test, or both. /catchup #028 limits the snapshot through task 028 in queue order. Catchup stops at a blocker and does not continue into new implementation tasks.
+
+While the Communicator responds, press Enter to queue another message for after the current response. The square stop icon interrupts the active chat turn; already queued messages continue afterward. If the app restarts with queued messages, use **Resume queued** after the previous process has exited. During a workflow Coordinator call, use **Guide coordinator** to queue the text in the message box, and **Stop coordinator** to interrupt the call. Resume the task to recover the interrupted call and deliver queued guidance. Interrupting a call does not undo actions it has already performed.
 
 ### Interactive console
 
@@ -186,7 +210,7 @@ When running in a terminal, enter commands while an agent is working. Redirected
 - `/message text` sends guidance to the active role. `/message @reviewer text` and `/message@reviewer text` target a role explicitly. Recipients are `@worker`, `@reviewer` (or `@working_reviewer`), `@independent_reviewer`, and `@coordinator` (or `@orchestrator`).
 - `/start @ROLE [#TASK] [text]` (also `/resume`) starts or resumes that role, optionally with guidance. For example, `/start @coordinator #027 Continue with the reviewer` selects task 027; `/start @coordinator Resume where the last task stopped` chooses the task automatically and sends the full sentence as guidance. Unprefixed IDs such as `027` or `T027` remain supported. A first word shaped like a task ID is interpreted as one; use `/message` first if the guidance must begin with such a word.
 - `/messages` or `/messagequeue` lists IDs, recipients, text, and delivery status. `/edit ID replacement text` and `/delete ID` work only while a message is queued.
-- `/help` lists the available commands. `/status` shows the current task and role. `/pause` (alias `/stop`) lets the current call and its queued guidance finish, saves the handoff, and stops before the next phase. Resume with `resume TASK_NUMBER`.
+- `/help` lists the available commands. `/status` shows the current task and role. `/pause` (alias `/stop`) lets the current call and its queued guidance finish, saves the handoff, and stops before the next phase. `/pause after task` continues all phases required by the selected workflow mode and stops before starting the next task; if a task is blocked, the request remains pending when it is resumed. Resume with `resume TASK_NUMBER`.
 
 Messages, edits, deletions, and delivery records are kept in the history directory's `console.json`. An interrupted delivery is recovered on resume; inspect the task history if the runner reports that a session cannot be recovered. Coordinator follow-ups must record a fresh MCP decision, which Python applies.
 
@@ -206,4 +230,4 @@ The console prefers the ID from the task filename. If there is no exact match an
 
 While the console is idle, `/message text` queues guidance for the next agent. `/resume` and `/resume next` resume the saved workflow or start the next eligible queued task if there is nothing to recover. Stopped work still needs to pass review before the queue advances.
 
-Guidance queued before a role starts is included in its first call. After the selected task completes, the runner continues with the normal task queue. Use `/pause` to finish the current call and return to the console; `/resume ROLE [TASK]` continues from there. `/quit` exits when idle. If a task stops at a review cycle limit, use `/resetlimit` for the only stopped task or `/resetlimit TASK` to select one, then resume it. Use `/recentlimit latest` or `/recentlimit recent` to select the task with the latest recorded activity. That task must be stopped before its limits can be reset. This restores the task's review and coordinator retry budgets and preserves its saved phase and findings. The coordinator continues to apply its recorded tool decisions, and ordinary noninteractive execution is unchanged.
+Guidance queued before a role starts is included in its first call. After the selected task completes, the runner continues with the normal task queue. Use `/pause` to finish the current call and return to the console; `/resume ROLE [TASK]` continues from there. `/quit` exits when idle. If a task stops at a review cycle limit, use `/resetlimit` for the only stopped task or `/resetlimit TASK` to select one, then resume it. Use `/resetlimit latest` or `/resetlimit recent` to select the task with the latest recorded activity. That task must be stopped before its limits can be reset. This restores the task's review and coordinator retry budgets and preserves its saved phase and findings. The coordinator continues to apply its recorded tool decisions, and ordinary noninteractive execution is unchanged.

@@ -98,7 +98,7 @@ def _publish(config, journal, plan):
 
 def recover_task_plans(config):
     folder = Path(config['task_dir'])
-    base = Path(config['orch_history_dir']) / runner.directory_hash(folder)
+    base = Path(config['orch_history_dir']) / runner.directory_hash(folder, Path(config['orch_history_dir']))
     ids = set()
     for journal in sorted((base / 'task-plans').glob('*.json')):
         plan = json.loads(journal.read_text(encoding='utf-8'))

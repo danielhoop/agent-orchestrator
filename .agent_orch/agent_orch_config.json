@@ -24,5 +24,8 @@
   "tasks_per_session": 5,
   "tool_commands": {},
   "task_group_sessions": [],
-  "independent_reviewer_sandbox": "workspace-write"
+  "independent_reviewer_enabled": true,
+  "independent_reviewer_sandbox": "workspace-write",
+  "portable_config": true,
+  "schedule": "dependencies"
 }
