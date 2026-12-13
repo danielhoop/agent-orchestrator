@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -555,6 +556,97 @@ class WorkflowConsoleTests(unittest.TestCase):
             self.assertEqual(calls.count(('002-prerequisite', 'worker')), 1)
             self.assertEqual(calls[-3:], [('001-work', 'worker'), ('001-work', 'working_reviewer'), ('001-work', 'independent_reviewer')])
             self.assertTrue(all(entry['status'] == 'finished' for entry in runner.inventory(tasks, root / 'history')[1]))
+
+    def test_automatic_prerequisite_checkpoints_source_before_separate_task_commit(self):
+        from types import SimpleNamespace
+        from internal.orchestrator_tools import handle
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            (tasks / '001-work.md').write_text('# Work', encoding='utf-8')
+            (root / '.gitignore').write_text('history/\ntasks/\n', encoding='utf-8')
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, text=True, encoding='utf-8').strip()
+            git('init')
+            git('config', 'user.name', 'Orchestrator Test')
+            git('config', 'user.email', 'test@example.invalid')
+            git('add', '.')
+            git('commit', '-m', 'Initial')
+            config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+            config.update(project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(root / 'history'),
+                          auto_commit=True, auto_decide=True, workflow_mode='rigorous', schedule='dependencies')
+            args = SimpleNamespace(resolved_config=config, codex='codex', resume_task=None, max_tasks=1, status=False)
+            control = runner.create_console_control(args, config)
+            args._console_control = control
+            calls = []
+            def invoke(command, role, prompt, config, registry, registry_path, history, phase, *rest, **kwargs):
+                calls.append((history.name, role))
+                if history.name == '001-work' and role == 'worker' and len(calls) == 1:
+                    (root / 'source.txt').write_text('In-progress source', encoding='utf-8')
+                    return 'DECISION_REQUIRED', 'Need preparation.'
+                if role == 'decision_maker':
+                    (root / 'decision.txt').write_text('Decision', encoding='utf-8')
+                    return 'PASS', 'Create a prerequisite.'
+                if role == 'coordinator':
+                    context = {'config': config, 'history': str(history)}
+                    created = handle(context, 'insert_task', {'request_id':'pre-1', 'title':'Prerequisite',
+                                     'instructions':'Preparation.', 'before_task':'001'})
+                    handle(context, 'set_dependencies', {'task':'001', 'depends':[created['task']], 'reason':'Required first.'})
+                    return 'CONTINUE_WORKER', 'Plan applied.'
+                if history.name == '002-prerequisite' and role == 'worker':
+                    self.assertEqual(git('status', '--porcelain'), '')
+                    (root / 'prerequisite.txt').write_text('Prerequisite work', encoding='utf-8')
+                return 'PASS', 'Done.'
+            with (patch.object(runner, 'executable_command', return_value=[]),
+                  patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print')):
+                runner.execute(args)
+            subjects = git('log', '--format=%s').splitlines()
+            self.assertEqual(subjects[:3], ['Complete task 001-work', 'Complete task 002-prerequisite',
+                                           'Checkpoint task 001-work before prerequisites'])
+            self.assertEqual(set(git('show', '--format=', '--name-only', 'HEAD~2').splitlines()), {'source.txt', 'decision.txt'})
+            self.assertEqual(git('show', '--format=', '--name-only', 'HEAD~1'), 'prerequisite.txt')
+            self.assertEqual(git('status', '--porcelain'), '')
+
+    def test_decision_maker_prompt_requires_a_decision_not_another_decision_request(self):
+        from types import SimpleNamespace
+        config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+        state = {'feedback': 'Choose the policy.'}
+        prompt = runner.workflow_prompt(config, SimpleNamespace(), Path('task.md'), Path('history'), state,
+                                        'make_decision', 'rigorous', 'independent_review',
+                                        runner.DEFAULT_AGENT_PROMPTS['phases']['make_decision'])
+        self.assertIn('exactly PASS', prompt)
+        self.assertNotIn('report DECISION_REQUIRED', prompt)
+
+    def test_prerequisite_checkpoint_requires_safe_baseline_and_recovers_after_save_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, text=True, encoding='utf-8').strip()
+            git('init')
+            git('config', 'user.name', 'Orchestrator Test')
+            git('config', 'user.email', 'test@example.invalid')
+            (root / '.gitignore').write_text('history/\n', encoding='utf-8')
+            git('add', '.')
+            git('commit', '-m', 'Initial')
+            (root / 'work.txt').write_text('work', encoding='utf-8')
+            state_path = root / 'history' / 'state.json'
+            state = {'auto_commit_safe': False, 'config': {'auto_commit': False}, 'attempt_after': 1}
+            runner.save(state_path, state)
+            control = runner.ConsoleControl(root / 'history' / 'console.json')
+            control.auto_commit = True
+            with self.assertRaisesRegex(RuntimeError, 'no clean working-tree checkpoint'):
+                runner.checkpoint_before_prerequisites(root, root / '001.md', state_path, control, {})
+            self.assertEqual(git('status', '--porcelain'), '?? work.txt')
+            state['auto_commit_safe'] = True
+            runner.save(state_path, state)
+            with patch.object(runner, 'save', side_effect=OSError('simulated crash')):
+                with self.assertRaises(OSError):
+                    runner.checkpoint_before_prerequisites(root, root / '001.md', state_path, control, {})
+            self.assertEqual(git('rev-list', '--count', 'HEAD'), '2')
+            runner.checkpoint_before_prerequisites(root, root / '001.md', state_path, control, {})
+            self.assertEqual(git('rev-list', '--count', 'HEAD'), '2')
+            self.assertEqual(json.loads(state_path.read_text(encoding='utf-8'))['prerequisite_checkpoint']['commit'], git('rev-parse', 'HEAD'))
 
     def test_auto_decide_recovers_stopped_coordinator_decision_checkpoint(self):
         from types import SimpleNamespace

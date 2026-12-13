@@ -1427,10 +1427,13 @@ def workflow_prompt(config, args, task, history, state, phase, mode, final_revie
     role = WORKFLOW_PHASES[phase]
     common = (f'Task file: {task}\nRead the task and relevant referenced material. Inspect the current working tree. '
               'Read applicable project instructions such as AGENTS.md. Preserve unrelated changes. Do not commit, stage changes, or edit the completion record. '
-              'If blocked by permissions or required verification, report BLOCKED. '
-              'If a decision is needed, including additional task proposals, report DECISION_REQUIRED with details. '
-              'Start your final response with exactly PASS, CHANGES_REQUIRED, BLOCKED or DECISION_REQUIRED on its own line, '
-              'followed by a nonempty explanation with findings and verification.\n')
+              + ('Make the decision yourself and start your final response with exactly PASS on its own line, '
+                 'followed by the decision, rationale, task changes, and any proposed tasks and dependencies.\n'
+                 if phase == 'make_decision' else
+                 'If blocked by permissions or required verification, report BLOCKED. '
+                 'If a decision is needed, including additional task proposals, report DECISION_REQUIRED with details. '
+                 'Start your final response with exactly PASS, CHANGES_REQUIRED, BLOCKED or DECISION_REQUIRED on its own line, '
+                 'followed by a nonempty explanation with findings and verification.\n'))
     if (phase == 'working_review' and mode != 'tests_only' and config['initial_rework_by'] == 'working_reviewer'
             and not (mode == 'review_only' and state.get('tests_complete'))):
         instruction += ' Fix issues yourself before reporting; report CHANGES_REQUIRED only for remaining issues.'
@@ -1482,6 +1485,37 @@ def task_started_with_clean_tree(project):
     except OSError:
         return False
     return result.returncode == 0 and not result.stdout.strip()
+
+
+def checkpoint_before_prerequisites(project, task, state_path, control, config):
+    """Commit the safely tracked, unfinished source task before switching tasks."""
+    state = json.loads(state_path.read_text(encoding='utf-8'))
+    if state.get('prerequisite_checkpoint'):
+        return
+    with control.lock:
+        auto_commit = config.get('auto_commit', False) if control.auto_commit is None else control.auto_commit
+        if not auto_commit:
+            return
+        if control.auto_commit_clean_task == task.name and not state.get('auto_commit_safe'):
+            state['auto_commit_safe'] = True
+        if not state.get('auto_commit_safe', state.get('config', {}).get('auto_commit', False)):
+            raise RuntimeError('Cannot checkpoint the current task before prerequisites: no clean working-tree checkpoint is recorded.')
+        marker = f"Orchestrator-Prerequisite-Checkpoint: {task}:{state.get('attempt_after', 0)}"
+        last = subprocess.run(['git', 'log', '-1', '--format=%B'], cwd=project, capture_output=True,
+                              text=True, encoding='utf-8', check=False)
+        commit = None
+        if last.returncode == 0 and marker in last.stdout.splitlines():
+            commit = git_output('rev-parse', 'HEAD', project_dir=project).strip()
+        elif git_output('status', '--porcelain', '--untracked-files=all', project_dir=project):
+            subprocess.run(['git', 'add', '-A'], cwd=project, check=True)
+            subprocess.run(['git', 'commit', '-m', f'Checkpoint task {task.stem} before prerequisites',
+                            '-m', 'In-progress task changes, including decision-maker edits. '
+                                  'Prerequisites, completion, review and tests may still be pending.',
+                            '-m', marker], cwd=project, check=True)
+            commit = git_output('rev-parse', 'HEAD', project_dir=project).strip()
+            control.report(f'Checkpointed unfinished task {task.name} before starting prerequisites.', flush=True)
+        state['prerequisite_checkpoint'] = {'marker': marker, 'commit': commit}
+        save(state_path, state)
 
 
 def execute_task(args, config, task, history_root):
@@ -2201,6 +2235,10 @@ def execute(args):
                 raise RuntimeError(f"Prerequisite {target['id']} is stopped; inspect its history before continuing.")
             if skip_partial and target['status'] == 'partial':
                 raise RuntimeError(f"Prerequisite {target['id']} is partial; rerun without --skip-partial.")
+            active_control = getattr(args, '_console_control', None)
+            if target['status'] != 'running' and active_control is not None:
+                checkpoint_before_prerequisites(Path(config.get('project_dir', ROOT)), folder / source['file'],
+                                                state_path, active_control, config)
             saved_resume, saved_role = args.resume_task, getattr(args, 'requested_role', None)
             args.resume_task = target['id'] if target['status'] == 'running' else None
             args.requested_role = None
@@ -2214,6 +2252,8 @@ def execute(args):
         state = json.loads(state_path.read_text(encoding='utf-8'))
         state['phase'] = state.pop('auto_resume_phase')
         state.pop('auto_waiting_prerequisites', None)
+        if state.get('prerequisite_checkpoint'):
+            state.setdefault('prerequisite_checkpoints', []).append(state.pop('prerequisite_checkpoint'))
         save(state_path, state)
         saved_resume, saved_role = args.resume_task, getattr(args, 'requested_role', None)
         args.resume_task, args.requested_role = source['id'], None
