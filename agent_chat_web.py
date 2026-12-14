@@ -457,13 +457,15 @@ class ChatService:
     CONFIG_FIELDS = ('task_dir', 'orch_history_dir', 'completed_file',
                      'agent_prompts_file', 'review_python', 'portable_config', 'auto_commit',
                      'schedule', 'independent_reviewer_sandbox', 'max_worker_loops',
-                     'max_reviewer_loops', 'tasks_per_session', 'task_group_sessions',
+                     'max_reviewer_loops', 'tasks_per_session', 'task_group_sessions', 'task_group_sessions_enabled',
                      'tool_commands', 'tool_commands_by_platform')
 
     def project_settings(self):
         path, data, version = self._project_config_snapshot()
+        values = {key: data.get(key) for key in self.CONFIG_FIELDS}
+        values['task_group_sessions_enabled'] = runner.task_group_sessions_enabled(data)
         return {'path': str(path), 'version': version,
-                'values': {key: data.get(key) for key in self.CONFIG_FIELDS},
+                'values': values,
                 'effective_paths': {key: self.config.get(key) for key in
                                     ('project_dir', 'orchestrator_root', 'task_dir', 'orch_history_dir', 'completed_file')},
                 'effective_sandbox': runner.reviewer_sandbox(data),
@@ -476,7 +478,8 @@ class ChatService:
         if not isinstance(changes, dict) or changes.keys() - set(self.CONFIG_FIELDS):
             raise ValueError('Invalid configuration fields.')
         with self.control.lock, self.lock:
-            if set(changes) - {'auto_commit'} and (self.busy or self.workflow_starting or (self.control.running and self.control.running.is_alive())):
+            live_fields = {'auto_commit', 'tasks_per_session'}
+            if set(changes) - live_fields and (self.busy or self.workflow_starting or (self.control.running and self.control.running.is_alive())):
                 raise RuntimeError('Wait for chat or pause the workflow before saving these configuration changes.')
             with runner.project_config_lock:
                 path, data, current = self._project_config_snapshot()
@@ -484,6 +487,8 @@ class ChatService:
                     raise RuntimeError('Project configuration changed on disk. Reopen Config before saving.')
                 updated = dict(data)
                 for key, value in changes.items():
+                    if key == 'tasks_per_session' and value is None:
+                        raise ValueError('Completed tasks per role session must be at least 1.')
                     if value is None:
                         updated.pop(key, None)
                     else:
@@ -499,6 +504,13 @@ class ChatService:
                     raise ValueError('Task directory must exist before it can be selected.')
                 if history_dir in (task_dir, Path(self.config['project_dir']).resolve()):
                     raise ValueError('History directory must be distinct from project and task directories.')
+                if (runner.task_group_sessions_enabled(updated)
+                        and set(changes).intersection({'task_group_sessions', 'task_group_sessions_enabled', 'task_dir', 'completed_file'})):
+                    if not task_dir.is_dir():
+                        raise ValueError('Task session groups: task directory must exist before validation.')
+                    completion_value = updated.get('completed_file')
+                    completed_file = resolve_path(completion_value) if completion_value else task_dir / '_completed.md'
+                    runner.validate_task_group_assignments(updated, task_dir, history_dir, completed_file)
                 if updated != data:
                     runner.save(path, updated)
                     if 'auto_commit' in changes:
@@ -507,7 +519,9 @@ class ChatService:
                         if (self.control.auto_commit and self.control.task
                                 and runner.task_started_with_clean_tree(Path(self.config['project_dir']))):
                             self.control.auto_commit_clean_task = self.control.task
-                    if set(changes) - {'auto_commit'}:
+                    if 'tasks_per_session' in changes:
+                        self.config['tasks_per_session'] = updated['tasks_per_session']
+                    if set(changes) - live_fields:
                         self.restart_required = True
                 return self.project_settings()
 

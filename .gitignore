@@ -1,3 +1,4 @@
 .orchestrator-history/
+.agent_orch/
 __pycache__/
 *.pyc

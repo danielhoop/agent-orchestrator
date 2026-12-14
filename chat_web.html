@@ -13,7 +13,8 @@ header { position: relative; background: var(--surface); border-bottom: 1px soli
 header h1 { font-size: 17px; margin: 0; font-weight: 700; }
 header p { color: var(--muted); font-size: 13px; margin: 4px 0 0; }
 main { flex: 1; overflow-y: auto; padding: 28px 24px; }
-#history { max-width: 812px; margin: auto; display: flex; flex-direction: column; gap: 24px; }
+#history { max-width: 812px; margin: auto; display: flex; flex-direction: column; gap: 0; }
+.chat-message-list, .chat-activity-list { display: flex; flex-direction: column; gap: 24px; }
 #older-status { max-width: 812px; margin: 0 auto 16px; color: var(--muted); text-align: center; font-size: 12px; }
 .empty { margin: 12vh auto 0; text-align: center; color: var(--soft); line-height: 1.6; }
 .turn { max-width: 100%; }
@@ -35,6 +36,9 @@ main { flex: 1; overflow-y: auto; padding: 28px 24px; }
 .turn .text-block > :first-child { margin-top: 0; }
 .turn .text-block > :last-child { margin-bottom: 0; }
 .turn .text p, .turn .text ul, .turn .text ol { margin: .65em 0; }
+.workflow-message-list { padding-left: 1.4em; }
+.workflow-message-list li + li { margin-top: .35em; }
+.workflow-message-list li > p { margin: .15em 0; }
 .turn .text pre { overflow-x: auto; white-space: pre; background: var(--user); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
 .turn .text code { font-family: ui-monospace, Consolas, monospace; font-size: .9em; }
 .turn .text :not(pre) > code { background: var(--user); border-radius: 4px; padding: 2px 4px; }
@@ -122,9 +126,14 @@ dialog::backdrop { background: #0009; }
 .task-list { border-right: 1px solid var(--border); }
 .task-list button { display: block; width: 100%; text-align: left; margin-bottom: 7px; background: transparent; color: var(--text); border: 1px solid var(--border); }
 .task-list button:hover { background: var(--icon-hover); }
-.task-list #task-sort { display: inline-flex; align-items: center; gap: 6px; width: auto; margin: 0 0 20px; padding: 6px 9px; color: var(--muted); background: transparent; border: 0; font-size: 12px; }
+.task-list #task-sort-menu { position: relative; width: fit-content; margin: 0 0 20px; }
+.task-list #task-sort { display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px; color: var(--muted); background: transparent; border: 0; border-radius: 8px; font-size: 12px; cursor: pointer; list-style: none; }
+.task-list #task-sort::-webkit-details-marker { display: none; }
 .task-list #task-sort:hover { color: var(--text); background: var(--icon-hover); }
 #task-sort svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#task-sort-options { position: fixed; z-index: 3; width: min(190px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow-y: auto; padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); box-shadow: 0 12px 30px #0003; }
+.task-list #task-sort-options button { margin: 0; padding: 8px; border: 0; font-size: 12px; }
+.task-list #task-sort-options button[aria-pressed="true"] { background: var(--icon-hover); }
 .task-meta { color: var(--muted); font-size: 13px; }
 .task-actions { display: flex; gap: 8px; margin: 12px 0; }
 .task-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.5; }
@@ -143,6 +152,8 @@ dialog::backdrop { background: #0009; }
 .config-section { border: 0; border-top: 1px solid var(--border); margin: 16px 0 0; padding: 12px 0 0; }
 .config-section legend { font-weight: 700; padding: 0 8px 0 0; }
 .config-row { display: grid; gap: 4px; margin: 10px 0; }
+.config-toggle-heading { display: flex; align-items: center; min-height: 28px; }
+.config-toggle-heading label { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; }
 .config-row input:not([type=checkbox]), .config-row select, .config-row textarea { width: 100%; min-width: 0; color: var(--text); background: var(--bg); border: 1px solid var(--form-border); border-radius: 7px; padding: 8px; font: inherit; }
 .config-row textarea { min-height: 90px; font-family: ui-monospace, monospace; }
 .config-row .task-meta { margin: 0 !important; }
@@ -202,10 +213,10 @@ dialog::backdrop { background: #0009; }
 </head>
 <body>
 <header><div><div class="chat-title"><h1>Agent orchestrator</h1><details id="chat-view-menu" hidden><summary aria-label="Message view: All messages"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg><span>All messages</span></summary><div id="chat-view-options"><button type="button" data-chat-view="mixed">All messages</button><button type="button" data-chat-view="workflow">Orchestrator messages</button><button type="button" data-chat-view="conversation">Communicator messages</button></div></details><label id="message-search-wrap" class="message-search" hidden><span class="sr-only">Search messages</span><input id="message-search" type="search" maxlength="200" placeholder="Search messages…" autocomplete="off"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"></circle><path d="m16 16 4.2 4.2"></path></svg></label></div><p id="project-label">Projects</p></div><div class="header-actions"><button type="button" id="open-tasks">Tasks</button><details class="menu actions-menu"><summary>Actions</summary><div class="menu-panel"><div class="menu-buttons"><button type="button" data-command="/resume">Resume work</button><button type="button" data-command="/catchup">Catch up</button><button type="button" data-command="/pause">Pause</button><button type="button" data-command="/pause after task">Pause after task</button><button type="button" data-command="/status">Status</button></div><p>Double-click a command to insert a template; use Tab to move between fields.</p><p data-template="catchup" tabindex="0" role="button"><code>/catchup #028</code> · verify implemented tasks through a queue boundary</p><p data-template="resume" tabindex="0" role="button"><code>/resume</code> · resume stopped work or continue the queue</p><p data-template="resume-role" tabindex="0" role="button"><code>/resume @reviewer #008</code> · resume a task with a role</p><p data-template="start" tabindex="0" role="button"><code>/start @worker #008 instructions</code> · start a role with guidance</p><p data-template="message" tabindex="0" role="button"><code>/message @reviewer text</code> · queue guidance for a role</p><p data-template="messages" tabindex="0" role="button"><code>/messages</code> · inspect queued guidance</p><p data-template="resetlimit" tabindex="0" role="button"><code>/resetlimit 008</code> · reset review limits for a stopped task</p><p data-template="resetlimit-latest" tabindex="0" role="button"><code>/resetlimit latest</code> · reset the most recently worked-on task’s limits</p><p data-template="delete" tabindex="0" role="button"><code>/delete ID</code> · remove queued guidance</p><p data-template="edit" tabindex="0" role="button"><code>/edit ID text</code> · change queued guidance</p><p>Roles: worker, reviewer, independent_reviewer, coordinator.</p></div></details><details class="menu project-menu"><summary aria-label="Project menu" title="Project menu"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></summary><div class="menu-panel"><button type="button" id="open-overview">Projects</button><button type="button" id="open-prompts">Agent instructions…</button><button type="button" id="open-agent-intelligence">Agent intelligence…</button><button type="button" id="open-workflow-mode">Workflow mode…</button><button type="button" id="open-config">Config…</button><button type="button" id="open-reset">Reset roles…</button><button type="button" id="open-history">History…</button></div></details></div><button id="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"><svg id="moon-icon" aria-hidden="true" viewBox="0 0 24 24" hidden><path d="M20.5 14.1A8.5 8.5 0 0 1 9.9 3.5 8.5 8.5 0 1 0 20.5 14.1Z"/></svg><svg id="sun-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg></button></header>
-<main id="scroll"><section id="overview"><h2>Projects</h2><p class="task-meta">Choose a project to continue, or enter a directory to open another.</p><form id="project-form"><input id="project-path" aria-label="Project directory" placeholder="Project directory" required><button type="submit">Open project</button></form><p id="overview-status" role="status"></p><div id="project-list"></div></section><div id="older-status" role="status" hidden></div><div id="history" hidden aria-live="polite"><p class="empty">Start a conversation with the Communicator.</p></div></main>
+<main id="scroll"><section id="overview"><h2>Projects</h2><p class="task-meta">Choose a project to continue, or enter a directory to open another.</p><form id="project-form"><input id="project-path" aria-label="Project directory" placeholder="Project directory" required><button type="submit">Open project</button></form><p id="overview-status" role="status"></p><div id="project-list"></div></section><div id="older-status" role="status" hidden></div><div id="history" hidden aria-live="polite"><div id="chat-message-list" class="chat-message-list"><p class="empty">Start a conversation with the Communicator.</p></div><div id="chat-activities" class="chat-activity-list"></div></div></main>
 <footer hidden><form id="form"><textarea id="message" aria-label="Message to Communicator" placeholder="Write a message to Communicator…" maxlength="100000"></textarea><div class="actions"><div class="recipient-line"><span id="status">Enter to send · Shift+Enter for a new line</span><label for="recipient">Recipient</label><select id="recipient"><option value="communicator">Communicator</option><option value="worker">Worker</option><option value="working_reviewer">Reviewer</option><option value="independent_reviewer">Independent reviewer</option><option value="coordinator">Coordinator</option><option value="decision_maker">Decision maker</option></select></div><div class="composer-buttons"><button id="resume-chat-queue" type="button" hidden>Resume queued</button><button id="pause-role" type="button" aria-label="Pause after role" title="Pause after role" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button><button id="stop-role" type="button" aria-label="Interrupt role" title="Interrupt role" hidden>■</button><button id="stop-chat" type="button" aria-label="Interrupt response" title="Interrupt response" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg></button><button id="send" type="submit" aria-label="Send message" title="Send message"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div></div></form></footer>
 <dialog id="pause-role-dialog" aria-label="Pause scheduled"><p id="pause-role-text"></p><button id="close-pause-role" type="button">OK</button></dialog>
-<dialog id="tasks-dialog"><div class="task-head"><h2>Tasks</h2><button type="button" id="close-tasks">Close</button></div><div class="task-layout"><nav class="task-list" aria-label="Tasks"><button id="task-sort" type="button" aria-label="Sort: number ascending. Click to change sort order" title="Click to change sort order"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M7 12h10m-7 5h4"/></svg><span id="task-sort-label">Number A–Z</span></button><div id="task-list"></div></nav><section id="task-detail" class="task-detail"><p>Select a task to view its details.</p></section></div></dialog>
+<dialog id="tasks-dialog"><div class="task-head"><h2>Tasks</h2><button type="button" id="close-tasks">Close</button></div><div class="task-layout"><nav class="task-list" aria-label="Tasks"><details id="task-sort-menu"><summary id="task-sort" aria-label="Sort tasks: number ascending" title="Sort tasks"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M7 12h10m-7 5h4"/></svg><span id="task-sort-label">Number A–Z</span></summary><div id="task-sort-options" aria-label="Task sort modes"></div></details><div id="task-list"></div></nav><section id="task-detail" class="task-detail"><p>Select a task to view its details.</p></section></div></dialog>
 <dialog id="history-dialog" aria-labelledby="history-title"><div class="task-head"><h2 id="history-title">History</h2><button type="button" id="close-history">Close</button></div><div class="task-layout"><nav class="task-list" aria-label="History filters and tasks"><label for="history-search">Search communications</label><input id="history-search" type="search" placeholder="Search keyword"><fieldset id="history-roles"><legend>Agent roles</legend><label><input type="checkbox" value="worker"> Worker</label><label><input type="checkbox" value="working_reviewer"> Reviewer</label><label><input type="checkbox" value="independent_reviewer"> Independent reviewer</label><label><input type="checkbox" value="coordinator"> Coordinator</label><label><input type="checkbox" value="decision_maker"> Decision maker</label></fieldset><p class="task-meta">No roles selected shows all roles.</p><div id="history-tasks"></div></nav><section id="history-detail" class="task-detail" aria-live="polite"><p>Select a task to view its communications.</p></section></div></dialog>
 <dialog id="prompts-dialog" aria-labelledby="prompts-title">
   <h2 id="prompts-title">Agent instructions</h2>
@@ -539,7 +550,7 @@ function modeFields(data) {
 function configFields(data) {
   const values = data.values, controls = new Map();
   const note = document.createElement('p'); note.className = 'task-meta';
-  note.textContent = 'Automatic commits apply immediately, including to the current task. Pause work and restart to apply other configuration changes. Command-line overrides take precedence. Task or history path changes do not move existing data.';
+  note.textContent = 'Automatic commits apply immediately, including to the current task. Completed tasks per role session applies to session rotation when the next task starts and can be changed during active work. Pause work and restart to apply other configuration changes. Command-line overrides take precedence. Task or history path changes do not move existing data.';
   settingsFields.append(note);
   function section(title) {
     const fieldset = document.createElement('fieldset'); fieldset.className = 'config-section';
@@ -561,6 +572,27 @@ function configFields(data) {
     if (help) { const hint = document.createElement('p'); hint.className = 'task-meta'; hint.textContent = help; row.append(hint); }
     parent.append(row); controls.set(key, {input, type, initial});
   }
+  function fieldWithLeadingToggle(parent, key, label, help, toggleKey, toggleLabel) {
+    const row = document.createElement('div'); row.className = 'config-row';
+    const heading = document.createElement('div'); heading.className = 'config-toggle-heading';
+    const toggle = document.createElement('input'); toggle.type = 'checkbox'; toggle.id = 'config-' + toggleKey;
+    const toggleInitial = values[toggleKey] !== false; toggle.checked = toggleInitial;
+    const labelEl = document.createElement('label'); labelEl.htmlFor = toggle.id;
+    labelEl.append(toggle, document.createTextNode(toggleLabel)); heading.append(labelEl);
+    const input = document.createElement('textarea'); input.id = 'config-' + key; input.setAttribute('aria-label', label);
+    input.value = values[key] == null ? '' : JSON.stringify(values[key], null, 2);
+    input.disabled = !toggle.checked;
+    toggle.addEventListener('change', () => {
+      input.disabled = !toggle.checked;
+      settingsSave.disabled = false;
+      settingsStatus.textContent = '';
+    });
+    row.append(heading, input);
+    if (help) { const hint = document.createElement('p'); hint.className = 'task-meta'; hint.textContent = help; row.append(hint); }
+    parent.append(row);
+    controls.set(toggleKey, {input: toggle, type: 'checkbox', initial: toggleInitial});
+    controls.set(key, {input, type: 'json', initial: values[key], enabledBy: toggleKey});
+  }
   const run = section('Execution');
   field(run, 'auto_commit', 'Automatically commit completed tasks', 'checkbox', 'Commits when the selected mode finishes; the message identifies any pending review or tests. The working tree must have been clean at task start or at a later checkpoint. All changes present at completion are included.');
   field(run, 'schedule', 'Task scheduling', 'select', '', [['', 'Default (fixed order)'], ['fixed', 'Fixed order'], ['dependencies', 'Dependencies']]);
@@ -569,8 +601,10 @@ function configFields(data) {
   const limits = section('Review and sessions');
   field(limits, 'max_worker_loops', 'Maximum unfinished-work continuations and reviewer correction cycles', 'number', 'The separate worker handoff limit is in Workflow mode.');
   field(limits, 'max_reviewer_loops', 'Maximum independent-review correction cycles', 'number');
-  field(limits, 'tasks_per_session', 'Completed tasks per role session', 'number', 'Used when task groups are not configured.');
-  field(limits, 'task_group_sessions', 'Task session groups (JSON)', 'json', 'Example: [["001", "002"], ["003"]]. Leave blank for no groups.');
+  field(limits, 'tasks_per_session', 'Completed tasks per role session', 'number', 'Used when task session groups are disabled or not configured. Changes apply when the next task starts; the current task keeps its existing role session.');
+  fieldWithLeadingToggle(limits, 'task_group_sessions', 'Task session groups (JSON)',
+    'Uncheck to ignore the configured groups while keeping their JSON here. Role sessions will use the normal shared session.',
+    'task_group_sessions_enabled', 'Task session groups (JSON)');
   const paths = section('Paths');
   const effective = document.createElement('pre'); effective.className = 'config-effective';
   effective.textContent = 'Currently in use:\n' + Object.entries(data.effective_paths).map(([key, value]) => key + ': ' + (value || '(default)')).join('\n'); paths.append(effective);
@@ -588,13 +622,19 @@ function configFields(data) {
   launchValues.textContent = Object.entries(data.launch_options).map(([key, value]) => key + ': ' + (value ?? '(default)')).join('\n'); launch.append(launchValues);
   return () => {
     const changes = {};
-    for (const [key, {input, type, initial}] of controls) {
+    for (const [key, {input, type, initial, enabledBy}] of controls) {
+      if (enabledBy && !controls.get(enabledBy).input.checked) continue;
       let value;
       if (type === 'checkbox') value = input.checked;
       else if (type === 'number') value = Number(input.value);
       else if (type === 'json') {
         if (!input.value.trim()) value = null;
-        else { try { value = JSON.parse(input.value); } catch { throw new Error('Enter valid JSON for ' + key + '.'); } }
+        else {
+          try { value = JSON.parse(input.value); }
+          catch {
+            throw new Error(key === 'task_group_sessions' ? 'Task session groups: enter valid JSON.' : 'Enter valid JSON for ' + key + '.');
+          }
+        }
       } else value = input.value.trim() || null;
       if (JSON.stringify(value) !== JSON.stringify(initial) && !(initial == null && value === false && type === 'checkbox')) changes[key] = value;
     }
@@ -738,7 +778,8 @@ forceResetButton.addEventListener('click', async () => {
 const taskDialog = document.querySelector('#tasks-dialog'), taskList = document.querySelector('#task-list'), taskDetail = document.querySelector('#task-detail');
 let selectedTask = null, taskEditing = false, findingsEditing = false, taskEntries = [];
 const taskSort = document.querySelector('#task-sort');
-const sortModes = [{value:'number-asc', label:'Number A–Z', description:'number ascending'}, {value:'number-desc', label:'Number Z–A', description:'number descending'}, {value:'date-desc', label:'Newest', description:'last agent activity, newest first'}, {value:'date-asc', label:'Oldest', description:'last agent activity, oldest first'}];
+const taskSortMenu = document.querySelector('#task-sort-menu'), taskSortOptions = document.querySelector('#task-sort-options');
+const sortModes = [{value:'number-asc', label:'Number A–Z', description:'number ascending'}, {value:'number-desc', label:'Number Z–A', description:'number descending'}, {value:'date-desc', label:'Newest', description:'last agent activity, newest first'}, {value:'date-asc', label:'Oldest', description:'last agent activity, oldest first'}, {value:'dependency-asc', label:'Dependencies ↑', menuLabel:'Dependencies: prerequisites first', description:'prerequisites first'}, {value:'dependency-desc', label:'Dependencies ↓', menuLabel:'Dependencies: dependents first', description:'dependents first'}];
 let sortIndex = 0;
 async function taskRequest(url, options) {
   const response = await fetch(url, options); const data = await response.json();
@@ -800,10 +841,38 @@ function taskStatus(task) {
   if (pending.length && ['review_pending', 'tests_pending'].includes(task.status)) return pending.join(' · ');
   return [task.status, ...pending].join(' · ');
 }
+function dependencyOrder(entries) {
+  const normalized = id => String(id).replace(/^([a-z]*)(\d+)$/i, (_, prefix, number) => prefix.toLowerCase() + (number.replace(/^0+/, '') || '0'));
+  const byNumber = (a, b) => a.id.localeCompare(b.id, undefined, {numeric: true, sensitivity: 'base'});
+  const byQueue = (a, b) => (a.sort_key ?? Number.MAX_SAFE_INTEGER) - (b.sort_key ?? Number.MAX_SAFE_INTEGER) || byNumber(a, b);
+  const byId = new Map(entries.map(task => [normalized(task.id), task]));
+  const indegree = new Map(entries.map(task => [task, 0]));
+  const dependents = new Map(entries.map(task => [task, []]));
+  for (const task of entries) {
+    for (const id of new Set((task.depends || []).map(normalized))) {
+      const dependency = byId.get(id);
+      if (!dependency) continue;
+      indegree.set(task, indegree.get(task) + 1);
+      dependents.get(dependency).push(task);
+    }
+  }
+  const ready = entries.filter(task => indegree.get(task) === 0).sort(byQueue);
+  const ordered = [];
+  while (ready.length) {
+    const task = ready.shift(); ordered.push(task);
+    for (const dependent of dependents.get(task)) {
+      indegree.set(dependent, indegree.get(dependent) - 1);
+      if (indegree.get(dependent) === 0) { ready.push(dependent); ready.sort(byQueue); }
+    }
+  }
+  // Keep every task visible even if a malformed dependency cycle exists.
+  return ordered.concat(entries.filter(task => indegree.get(task) > 0).sort(byQueue));
+}
 function renderTaskList() {
   taskList.replaceChildren();
   const byNumber = (a, b) => a.id.localeCompare(b.id, undefined, {numeric: true, sensitivity: 'base'});
-  const tasks = [...taskEntries].sort((a, b) => {
+  const mode = sortModes[sortIndex].value;
+  const tasks = mode.startsWith('dependency-') ? dependencyOrder(taskEntries) : [...taskEntries].sort((a, b) => {
     if (sortModes[sortIndex].value === 'number-desc') return byNumber(b, a);
     if (sortModes[sortIndex].value.startsWith('date-')) {
       if (a.last_activity == null) return b.last_activity == null ? byNumber(a, b) : 1;
@@ -813,17 +882,39 @@ function renderTaskList() {
     }
     return byNumber(a, b);
   });
+  if (mode === 'dependency-desc') tasks.reverse();
   for (const task of tasks) { const button = taskButton(task.id + ' · ' + taskStatus(task), async () => { if ((taskEditing || findingsEditing) && !confirm('Discard unsaved changes?')) return; try { selectedTask = await taskRequest('/api/task?id=' + encodeURIComponent(task.id)); taskEditing = false; findingsEditing = false; renderTask(); } catch (error) { alert(error.message); } }); button.title = task.file + (task.last_activity == null ? '' : ' · Last activity ' + new Date(task.last_activity * 1000).toLocaleString()); taskList.append(button); }
 }
 async function loadTasks() {
   const data = await taskRequest('/api/tasks'); taskEntries = data.tasks; renderTaskList();
 }
-taskSort.addEventListener('click', async () => {
-  sortIndex = (sortIndex + 1) % sortModes.length;
-  const mode = sortModes[sortIndex];
-  document.querySelector('#task-sort-label').textContent = mode.label;
-  taskSort.setAttribute('aria-label', 'Sort: ' + mode.description + '. Click to change sort order');
-  try { await loadTasks(); } catch (error) { alert(error.message); }
+for (const [index, mode] of sortModes.entries()) {
+  const option = taskButton(mode.menuLabel || mode.label, () => {
+    sortIndex = index;
+    document.querySelector('#task-sort-label').textContent = mode.label;
+    taskSort.setAttribute('aria-label', 'Sort tasks: ' + mode.description);
+    for (const [otherIndex, button] of [...taskSortOptions.children].entries()) button.setAttribute('aria-pressed', String(otherIndex === index));
+    taskSortMenu.open = false;
+    taskSort.focus();
+    renderTaskList();
+  });
+  option.title = mode.description;
+  option.setAttribute('aria-pressed', String(index === sortIndex));
+  taskSortOptions.append(option);
+}
+document.addEventListener('click', event => { if (taskSortMenu.open && !taskSortMenu.contains(event.target)) taskSortMenu.open = false; });
+taskSortMenu.addEventListener('toggle', () => {
+  if (!taskSortMenu.open) return;
+  const anchor = taskSort.getBoundingClientRect(), dialog = taskDialog.getBoundingClientRect();
+  const menu = taskSortOptions.getBoundingClientRect();
+  taskSortOptions.style.left = Math.max(dialog.left + 8, Math.min(anchor.left, dialog.right - menu.width - 8)) + 'px';
+  taskSortOptions.style.top = Math.max(dialog.top + 8, Math.min(anchor.bottom + 4, dialog.bottom - menu.height - 8)) + 'px';
+});
+taskList.parentElement.addEventListener('scroll', () => { taskSortMenu.open = false; });
+taskSortMenu.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && taskSortMenu.open) {
+    event.preventDefault(); event.stopPropagation(); taskSortMenu.open = false; taskSort.focus();
+  }
 });
 document.querySelector('#open-tasks').addEventListener('click', async () => { try { await loadTasks(); taskDialog.showModal(); } catch (error) { alert(error.message); } });
 document.querySelector('#close-tasks').addEventListener('click', () => requestDialogClose(taskDialog));
@@ -875,6 +966,7 @@ historySearch.addEventListener('input', renderHistory); historyRoles.addEventLis
 
 const form = document.querySelector('#form'), input = document.querySelector('#message');
 const history = document.querySelector('#history'), status = document.querySelector('#status');
+const messageList = document.querySelector('#chat-message-list'), activityList = document.querySelector('#chat-activities');
 const olderStatus = document.querySelector('#older-status');
 const messageSearch = document.querySelector('#message-search'), messageSearchWrap = document.querySelector('#message-search-wrap');
 const send = document.querySelector('#send'), scroll = document.querySelector('#scroll');
@@ -883,8 +975,9 @@ const pauseRole = document.querySelector('#pause-role'), recipient = document.qu
 const independentRecipient = recipient.querySelector('[value="independent_reviewer"]');
 const pauseRoleDialog = document.querySelector('#pause-role-dialog'), pauseRoleText = document.querySelector('#pause-role-text');
 const resumeChatQueue = document.querySelector('#resume-chat-queue');
-let busy = false, sending = false, stoppingChat = false, stopError = '', last = '', projectOpen = false;
+let busy = false, sending = false, stoppingChat = false, stopError = '', projectOpen = false;
 let lastChatState = null;
+let renderedContentKey = null, renderedMessageSignatures = [], renderedTurns = [], renderedActivityKey = null;
 let chatMessages = [], loadedMessageStart = 0, loadedMessageEnd = 0;
 let chatMessagesLoaded = false, loadedOlderMessages = false, loadingOlderMessages = false, refreshInFlight = false, olderLoadError = '';
 let olderLoadArmed = true;
@@ -956,7 +1049,8 @@ async function openProject(path) {
   } catch (error) { overviewStatus.textContent = error.message; }
 }
 async function showProject(path) {
-  last = ''; chatMessages = []; loadedMessageStart = loadedMessageEnd = 0;
+  renderedContentKey = null; renderedMessageSignatures = []; renderedTurns = []; renderedActivityKey = null;
+  chatMessages = []; loadedMessageStart = loadedMessageEnd = 0;
   chatMessagesLoaded = loadedOlderMessages = loadingOlderMessages = false;
   olderLoadError = ''; olderLoadArmed = true;
   clearTimeout(searchTimer); searchRequest++; activeSearchQuery = ''; searchResults = null; searchMatchCount = 0; searchError = '';
@@ -1092,72 +1186,152 @@ function chatStateWithLoadedMessages(state) {
   return {...state, messages: chatMessages, message_start: loadedMessageStart,
     total_messages: loadedMessageEnd, has_older_messages: loadedMessageStart > 0};
 }
+function messageSignature(message) {
+  return JSON.stringify([message.role, message.text, message.channel, message.queued, message.timestamp]);
+}
+function appendCodeCopyButtons(block) {
+  for (const pre of block.querySelectorAll('pre')) {
+    const code = pre.querySelector('code');
+    if (code) pre.append(copyButton('Copy code', () => code.textContent));
+  }
+}
+function appendTextBlock(parent, content) {
+  const block = document.createElement('div'); block.className = 'text-block';
+  if (markdown) block.innerHTML = markdown.render(content); else block.textContent = content;
+  appendCodeCopyButtons(block);
+  parent.append(block);
+}
+function appendWorkflowItem(list, content) {
+  const item = document.createElement('li');
+  if (markdown) item.innerHTML = markdown.render(content); else item.textContent = content;
+  appendCodeCopyButtons(item);
+  list.append(item);
+}
+function updateTurnTimestamp(turn, value) {
+  if (!value) return;
+  const formatted = formatMessageTimestamp(value);
+  if (!formatted) return;
+  if (!turn.timeNode) {
+    turn.timeNode = document.createElement('time');
+    turn.timeNode.className = 'turn-timestamp';
+    turn.tools.append(turn.timeNode);
+  }
+  turn.timeNode.dateTime = value;
+  turn.timeNode.textContent = formatted;
+}
+function createRenderedTurn(message) {
+  const turn = {role: message.role, channel: message.channel, blocks: [...message.blocks], queued: message.queued,
+    node: document.createElement('section'), text: document.createElement('div'), list: null, tools: document.createElement('div'), timeNode: null};
+  turn.node.className = 'turn ' + turn.role;
+  const heading = document.createElement('div'); heading.className = 'turn-heading';
+  const label = document.createElement('div'); label.className = 'label'; label.textContent = chatMessageLabel(message);
+  if (turn.queued) label.textContent += ' · queued';
+  turn.tools.className = 'turn-tools';
+  turn.tools.append(copyButton('Copy message as Markdown', () => turn.blocks.join('\n\n')));
+  updateTurnTimestamp(turn, message.timestamp);
+  heading.append(label, turn.tools);
+  turn.text.className = 'text';
+  if (turn.role === 'system' && turn.blocks.length > 1) {
+    turn.list = document.createElement('ul'); turn.list.className = 'workflow-message-list';
+    for (const content of turn.blocks) appendWorkflowItem(turn.list, content);
+    turn.text.append(turn.list);
+  } else for (const content of turn.blocks) appendTextBlock(turn.text, content);
+  turn.node.append(heading, turn.text);
+  return turn;
+}
+function appendToRenderedTurn(turn, message) {
+  turn.blocks.push(message.text);
+  if (turn.role === 'system') {
+    if (!turn.list) {
+      turn.list = document.createElement('ul'); turn.list.className = 'workflow-message-list';
+      turn.text.replaceChildren();
+      for (const content of turn.blocks) appendWorkflowItem(turn.list, content);
+      turn.text.append(turn.list);
+    } else appendWorkflowItem(turn.list, message.text);
+  } else {
+    appendTextBlock(turn.text, message.text);
+    updateTurnTimestamp(turn, message.timestamp);
+  }
+}
+function groupedMessages(messages) {
+  const turns = [];
+  for (const message of messages) {
+    const previous = turns[turns.length - 1];
+    if (message.role === 'system' && previous && previous.role === 'system') previous.blocks.push(message.text);
+    else if (!['user', 'system', 'error'].includes(message.role) && previous && previous.role === message.role) {
+      previous.blocks.push(message.text);
+      previous.timestamp = message.timestamp || previous.timestamp;
+    } else turns.push({role: message.role, channel: message.channel, blocks: [message.text], queued: message.queued, timestamp: message.timestamp});
+  }
+  return turns;
+}
+function renderMessageList(state) {
+  messageList.replaceChildren(); renderedTurns = [];
+  const visible = activeSearchQuery ? (searchResults || []) : visibleChatMessages(state.messages, selectedChatView);
+  if (activeSearchQuery) {
+    const summary = document.createElement('p'); summary.className = 'search-summary';
+    summary.textContent = searchError || (searchResults === null ? 'Searching…' : `${searchMatchCount} ${searchMatchCount === 1 ? 'message' : 'messages'} match “${activeSearchQuery}”`);
+    messageList.append(summary);
+  }
+  if (!visible.length && !(activeSearchQuery && searchResults === null)) {
+    const empty = document.createElement('p'); empty.className = 'empty';
+    empty.textContent = activeSearchQuery ? (searchError ? 'Search could not be completed.' : 'No matching messages.') :
+      (state.messages.length ? 'No messages in this view.' : 'Start a conversation with the Communicator.');
+    messageList.append(empty);
+  }
+  for (const message of groupedMessages(visible)) {
+    const turn = createRenderedTurn(message);
+    renderedTurns.push(turn); messageList.append(turn.node);
+  }
+}
+function appendIncomingMessages(messages) {
+  const visible = visibleChatMessages(messages, selectedChatView);
+  if (visible.length) messageList.querySelector('.empty')?.remove();
+  for (const message of visible) {
+    const previous = renderedTurns[renderedTurns.length - 1];
+    if (message.role === 'system' && previous?.role === 'system') appendToRenderedTurn(previous, message);
+    else if (!['user', 'system', 'error'].includes(message.role) && previous?.role === message.role) appendToRenderedTurn(previous, message);
+    else {
+      const turn = createRenderedTurn({...message, blocks: [message.text]});
+      renderedTurns.push(turn); messageList.append(turn.node);
+    }
+  }
+}
+function renderActivities(state) {
+  const key = JSON.stringify([state.busy, state.workflow_running, state.role, selectedChatView]);
+  if (key === renderedActivityKey) return;
+  renderedActivityKey = key;
+  activityList.replaceChildren();
+  const activities = [];
+  if (state.busy && selectedChatView !== 'workflow') activities.push('Communicator is responding…');
+  if (state.workflow_running && selectedChatView !== 'conversation') activities.push(state.role ? state.role.replaceAll('_', ' ') + ' is working…' : 'Workflow is running…');
+  for (const label of activities) {
+    const activity = document.createElement('div'); activity.className = 'activity'; activity.setAttribute('role', 'status');
+    const spinner = document.createElement('span'); spinner.className = 'spinner'; spinner.setAttribute('aria-hidden', 'true');
+    activity.append(spinner, document.createTextNode(label)); activityList.append(activity);
+  }
+}
 function render(state) {
   lastChatState = state;
   olderStatus.hidden = !state.has_older_messages || Boolean(activeSearchQuery || messageSearch.value.trim());
   olderStatus.textContent = loadingOlderMessages ? 'Loading older messages…' : olderLoadError || 'Scroll up to load 50 older messages';
-  const next = JSON.stringify([state.messages, state.total_messages, state.busy, state.workflow_running, state.task, state.role,
-    selectedChatView, activeSearchQuery, searchResults === null ? null : searchResults.length, searchMatchCount, searchError]);
-  if (next !== last) {
-    const follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
-    history.replaceChildren();
-    const visible = activeSearchQuery ? (searchResults || []) : visibleChatMessages(state.messages, selectedChatView);
-    if (activeSearchQuery) {
-      const summary = document.createElement('p'); summary.className = 'search-summary';
-      summary.textContent = searchError || (searchResults === null ? 'Searching…' : `${searchMatchCount} ${searchMatchCount === 1 ? 'message' : 'messages'} match “${activeSearchQuery}”`);
-      history.append(summary);
-    }
-    if (!visible.length && !(activeSearchQuery && searchResults === null)) {
-      const empty = document.createElement('p'); empty.className = 'empty';
-      empty.textContent = activeSearchQuery ? (searchError ? 'Search could not be completed.' : 'No matching messages.') :
-        (state.messages.length ? 'No messages in this view.' : 'Start a conversation with the Communicator.');
-      history.append(empty);
-    }
-    const turns = [];
-    for (const message of visible) {
-      const previous = turns[turns.length - 1];
-      if (!['user', 'system', 'error'].includes(message.role) && previous && previous.role === message.role) {
-        previous.blocks.push(message.text);
-        previous.timestamp = message.timestamp || previous.timestamp;
-      }
-      else turns.push({role: message.role, channel: message.channel, blocks: [message.text], queued: message.queued, timestamp: message.timestamp});
-    }
-    for (const message of turns) {
-      const turn = document.createElement('section'); turn.className = 'turn ' + message.role;
-      const label = document.createElement('div'); label.className = 'label'; label.textContent = chatMessageLabel(message);
-      if (message.queued) label.textContent += ' · queued';
-      const heading = document.createElement('div'); heading.className = 'turn-heading';
-      const tools = document.createElement('div'); tools.className = 'turn-tools';
-      tools.append(copyButton('Copy message as Markdown', () => message.blocks.join('\n\n')));
-      const formattedTimestamp = formatMessageTimestamp(message.timestamp);
-      if (formattedTimestamp) {
-        const timestamp = document.createElement('time');
-        timestamp.className = 'turn-timestamp'; timestamp.dateTime = message.timestamp; timestamp.textContent = formattedTimestamp;
-        tools.append(timestamp);
-      }
-      heading.append(label, tools);
-      const text = document.createElement('div'); text.className = 'text';
-      for (const content of message.blocks) {
-        const block = document.createElement('div'); block.className = 'text-block';
-        if (markdown) block.innerHTML = markdown.render(content); else block.textContent = content;
-        for (const pre of block.querySelectorAll('pre')) {
-          const code = pre.querySelector('code');
-          if (code) pre.append(copyButton('Copy code', () => code.textContent));
-        }
-        text.append(block);
-      }
-      turn.append(heading, text); history.append(turn);
-    }
-    const activities = [];
-    if (state.busy && selectedChatView !== 'workflow') activities.push('Communicator is responding…');
-    if (state.workflow_running && selectedChatView !== 'conversation') activities.push(state.role ? state.role.replaceAll('_', ' ') + ' is working…' : 'Workflow is running…');
-    for (const label of activities) {
-      const activity = document.createElement('div'); activity.className = 'activity'; activity.setAttribute('role', 'status');
-      const spinner = document.createElement('span'); spinner.className = 'spinner'; spinner.setAttribute('aria-hidden', 'true');
-      activity.append(spinner, document.createTextNode(label)); history.append(activity);
-    }
-    last = next; if (follow) scroll.scrollTop = scroll.scrollHeight;
+  const signatures = state.messages.map(messageSignature);
+  const contentKey = JSON.stringify([selectedChatView, activeSearchQuery, searchResults?.map(messageSignature) ?? null,
+    searchMatchCount, searchError]);
+  const samePrefix = renderedMessageSignatures.length <= signatures.length &&
+    renderedMessageSignatures.every((signature, index) => signature === signatures[index]);
+  let follow = false;
+  if (renderedContentKey === contentKey && samePrefix && signatures.length > renderedMessageSignatures.length && !activeSearchQuery) {
+    follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
+    appendIncomingMessages(state.messages.slice(renderedMessageSignatures.length));
+  } else if (renderedContentKey !== contentKey || !samePrefix || signatures.length !== renderedMessageSignatures.length) {
+    follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
+    renderMessageList(state);
   }
+  renderedContentKey = contentKey;
+  renderedMessageSignatures = signatures;
+  renderActivities(state);
+  if (follow) scroll.scrollTop = scroll.scrollHeight;
   busy = state.busy;
   independentRecipient.disabled = state.independent_reviewer_enabled === false;
   if (independentRecipient.disabled && recipient.value === 'independent_reviewer') recipient.value = 'communicator';
@@ -1183,11 +1357,11 @@ function scheduleMessageSearch(delay = 1000) {
   searchTimer = setTimeout(async () => {
     if (!query) {
       activeSearchQuery = ''; searchResults = null; searchMatchCount = 0; searchError = '';
-      last = ''; if (lastChatState) render(lastChatState);
+      if (lastChatState) render(lastChatState);
       return;
     }
     activeSearchQuery = query; searchResults = null; searchMatchCount = 0; searchError = '';
-    last = ''; if (lastChatState) render(lastChatState);
+    if (lastChatState) render(lastChatState);
     const params = new URLSearchParams({q: query, view: selectedChatView});
     try {
       const response = await fetch('/api/search-messages?' + params.toString());
@@ -1199,7 +1373,7 @@ function scheduleMessageSearch(delay = 1000) {
       if (request !== searchRequest) return;
       searchResults = []; searchError = error.message;
     }
-    last = ''; if (lastChatState) render(lastChatState);
+    if (lastChatState) render(lastChatState);
   }, delay);
 }
 async function loadOlderMessages() {

@@ -651,6 +651,14 @@ def independent_reviewer_enabled(config):
     return config.get('independent_reviewer_enabled', True)
 
 
+def task_group_sessions_enabled(config):
+    return config.get('task_group_sessions_enabled', True)
+
+
+def configured_task_group_sessions(config):
+    return config.get('task_group_sessions', []) if task_group_sessions_enabled(config) else []
+
+
 def pending_verification(state):
     return {'review_pending': not state.get('review_complete', False),
             'tests_pending': not state.get('tests_complete', False)}
@@ -768,7 +776,8 @@ def role_settings(config, role):
 def execution_config_signature(config):
     runtime_settings = {'schedule', 'review_python', 'tool_commands', 'tool_commands_by_platform',
                         'portable_config', 'independent_reviewer_sandbox', 'agent_prompts_file', 'workflow_mode',
-                        'independent_reviewer_enabled', 'initial_rework_by', 'max_worker_handoffs', 'auto_commit', 'auto_decide'}
+                        'independent_reviewer_enabled', 'initial_rework_by', 'max_worker_handoffs', 'auto_commit', 'auto_decide',
+                        'task_group_sessions', 'task_group_sessions_enabled', 'tasks_per_session'}
     result = {key: value for key, value in config.items() if key not in runtime_settings}
     result['roles'] = {role: {key: value for key, value in entry.items() if key not in AGENT_INTELLIGENCE_KEYS}
                        for role, entry in config.get('roles', {}).items()
@@ -795,6 +804,8 @@ def validate_configuration(data):
         raise ValueError('auto_commit must be true or false')
     if type(data.get('auto_decide', False)) is not bool:
         raise ValueError('auto_decide must be true or false')
+    if type(task_group_sessions_enabled(data)) is not bool:
+        raise ValueError('task_group_sessions_enabled must be true or false')
     for key in ('project_dir', 'task_dir', 'orch_history_dir', 'completed_file', 'review_python', 'agent_prompts_file'):
         if key in data and (not isinstance(data[key], str) or not data[key].strip()):
             raise ValueError(f'{key} must be a nonempty path')
@@ -827,22 +838,26 @@ def validate_configuration(data):
             raise ValueError(f'Invalid {key}')
     if 'max_worker_handoffs' in data and (type(data['max_worker_handoffs']) is not int or data['max_worker_handoffs'] < 0):
         raise ValueError('Invalid max_worker_handoffs')
-    groups = data.get('task_group_sessions', [])
-    if not isinstance(groups, list):
-        raise ValueError('task_group_sessions must be a list of nonempty task ID lists')
-    seen = set()
-    for group in groups:
-        if not isinstance(group, list) or not group:
-            raise ValueError('Each task session group must be a nonempty list')
-        for item in group:
-            if not isinstance(item, str):
-                raise ValueError('Task IDs must be strings')
-            if item.casefold().startswith('t'):
-                raise ValueError(f'Omit the T prefix from task group IDs: {item}')
-            identifier = task_id(item)
-            if identifier in seen:
-                raise ValueError(f'Task ID appears more than once in task_group_sessions: {item}')
-            seen.add(identifier)
+    if task_group_sessions_enabled(data):
+        groups = data.get('task_group_sessions', [])
+        if not isinstance(groups, list):
+            raise ValueError('Task session groups: must be a list of nonempty task ID lists')
+        seen = set()
+        for group in groups:
+            if not isinstance(group, list) or not group:
+                raise ValueError('Task session groups: each group must be a nonempty list')
+            for item in group:
+                if not isinstance(item, str):
+                    raise ValueError('Task session groups: task IDs must be strings')
+                if item.casefold().startswith('t'):
+                    raise ValueError(f'Task session groups: omit the T prefix from task group IDs: {item}')
+                try:
+                    identifier = task_id(item)
+                except ValueError as exc:
+                    raise ValueError(f'Task session groups: {exc}') from exc
+                if identifier in seen:
+                    raise ValueError(f'Task session groups: task ID appears more than once: {item}')
+                seen.add(identifier)
     return data
 
 
@@ -1372,8 +1387,9 @@ def recover_attempt(history, after, phase, role, registry):
 
 
 def workflow_registry_path(base, task, config):
-    group = task_group(task, config.get('task_group_sessions', [])) if task else None
-    if task is not None and group is None and config.get('task_group_sessions'):
+    configured_groups = configured_task_group_sessions(config)
+    group = task_group(task, configured_groups) if task else None
+    if task is not None and group is None and configured_groups:
         group = [task_id(task.name.split('-', 1)[0])]
     group_key = hashlib.sha256(json.dumps(group).encode()).hexdigest()[:16] if group else None
     return base / (f'sessions-group-{group_key}.json' if group else 'sessions.json'), group
@@ -1522,16 +1538,27 @@ def execute_task(args, config, task, history_root):
     project = Path(config.get('project_dir', ROOT))
     folder_key = directory_hash(task.parent, history_root)
     base = history_root / folder_key
-    registry_path, group = workflow_registry_path(base, task, config)
+    history = base / task.stem
+    identifier = task_id(task.name.split('-', 1)[0])
+    state_path = history / 'state.json'
+    session_config = config
+    if state_path.exists():
+        saved_state_for_session = json.loads(state_path.read_text(encoding='utf-8'))
+        if saved_state_for_session.get('in_progress'):
+            saved_task_config = resolve_saved_config(dict(saved_state_for_session['config']), config)
+            session_config = dict(config)
+            for key in ('task_group_sessions', 'task_group_sessions_enabled'):
+                if key in saved_task_config:
+                    session_config[key] = saved_task_config[key]
+                else:
+                    session_config.pop(key, None)
+    registry_path, group = workflow_registry_path(base, task, session_config)
     registry = json.loads(registry_path.read_text(encoding='utf-8')) if registry_path.exists() else {'roles': {}}
     coordinator_path = base / 'coordinator-session.json'
     coordinator_registry = json.loads(coordinator_path.read_text(encoding='utf-8')) if coordinator_path.exists() else {'roles': {}}
-    history = base / task.stem
     decision_registry_path = history / 'decision-maker-session.json'
     decision_registry = (json.loads(decision_registry_path.read_text(encoding='utf-8'))
                          if decision_registry_path.exists() else {'roles': {}})
-    identifier = task_id(task.name.split('-', 1)[0])
-    state_path = history / 'state.json'
     mode = workflow_mode(config)
     active_control = getattr(args, '_console_control', None)
     initial_auto_commit = (active_control.auto_commit if active_control is not None and active_control.auto_commit is not None
@@ -2087,6 +2114,24 @@ def save_inventory(base, folder, entries):
     return data
 
 
+def validate_task_group_assignments(config, folder, history_root, completed_file=None,
+                                    planned_tasks=(), entries=None):
+    groups = configured_task_group_sessions(config)
+    if not groups:
+        return
+    if entries is None:
+        _, entries = inventory(folder, history_root, completed_file)
+    known = {task_id(entry['id']) for entry in entries} | {task_id(item) for item in planned_tasks}
+    grouped = {task_id(item) for group in groups for item in group} | {task_id(item) for item in planned_tasks}
+    unknown = sorted(grouped - known)
+    if unknown:
+        raise ValueError('Task session groups: task IDs do not exist: ' + ', '.join(unknown))
+    missing = [entry['id'] for entry in entries
+               if entry['status'] != 'finished' and task_id(entry['id']) not in grouped]
+    if missing:
+        raise ValueError('Task session groups: every unfinished task must belong to a group: ' + ', '.join(missing))
+
+
 def execute(args):
     config = getattr(args, 'resolved_config', None) or resolve_config(args)
     folder = Path(config['task_dir']).expanduser().resolve()
@@ -2114,16 +2159,7 @@ def execute(args):
     if use_dependencies:
         dependency_graph(entries)
     data = save_inventory(base, folder, entries)
-    groups = config.get('task_group_sessions', [])
-    if groups:
-        grouped = {task_id(item) for group in groups for item in group} | planned_tasks
-        for journal in (base / 'insertions').glob('*.json'):
-            inserted = json.loads(journal.read_text(encoding='utf-8'))
-            if inserted.get('status') in ('prepared', 'completed') and (folder / inserted['file']).exists():
-                grouped.add(task_id(inserted['id']))
-        missing = [entry['id'] for entry in entries if task_id(entry['id']) not in grouped and entry['status'] != 'finished']
-        if missing:
-            raise ValueError('Every unfinished task must belong to a task_group_sessions group: ' + ', '.join(missing))
+    validate_task_group_assignments(config, folder, history_root, config.get('completed_file'), planned_tasks, entries)
     if args.status:
         print(json.dumps(data, indent=2))
         return
@@ -2592,7 +2628,7 @@ def create_console_control(args, config):
                 registry_path = base / 'coordinator-session.json'
             else:
                 task = None
-                if config.get('task_group_sessions'):
+                if configured_task_group_sessions(config):
                     _, entries = inventory(folder, history_root, config.get('completed_file'))
                     if identifier:
                         matches = [entry for entry in entries if task_id(entry['id']) == task_id(identifier)]
