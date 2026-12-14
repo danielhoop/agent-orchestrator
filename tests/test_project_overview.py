@@ -15,6 +15,38 @@ import agent_orchestrator as runner
 
 
 class ProjectOverviewTests(unittest.TestCase):
+    def test_directory_picker_http_selection_cancellation_and_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {'project_dir': str(root), 'task_dir': str(root / 'tasks'),
+                      'orch_history_dir': str(root / 'history')}
+            service = web.ChatService(SimpleNamespace(project_dir=None), config)
+            server = web.LocalServer(('127.0.0.1', 0), service)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            url = 'http://' + server.host
+            try:
+                with patch.object(web, 'choose_project_directory', side_effect=[str(root), '', RuntimeError('Picker unavailable')]):
+                    with self.assertRaises(HTTPError) as rejected:
+                        urlopen(Request(url + '/api/choose-project-directory', data=b'{}', headers={'Origin': url}))
+                    self.assertEqual(rejected.exception.code, 403)
+                    rejected.exception.close()
+                    for expected in (str(root), ''):
+                        request = Request(url + '/api/choose-project-directory', data=b'{}',
+                                          headers={'Origin': url, 'X-Chat-Token': server.token})
+                        with urlopen(request) as response:
+                            self.assertEqual(json.load(response)['project_dir'], expected)
+                    request = Request(url + '/api/choose-project-directory', data=b'{}',
+                                      headers={'Origin': url, 'X-Chat-Token': server.token})
+                    with self.assertRaises(HTTPError) as failed:
+                        urlopen(request)
+                    self.assertEqual(json.load(failed.exception)['error'], 'Picker unavailable')
+                    failed.exception.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_remembers_and_reopens_project_with_its_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

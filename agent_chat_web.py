@@ -9,6 +9,8 @@ import tempfile
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, parse_qs
 import secrets
+import subprocess
+import sys
 import threading
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +30,23 @@ class AgentIntelligenceValidationError(ValueError):
 
 class ResetRecoveryRequired(RuntimeError):
     pass
+
+
+def choose_project_directory():
+    # Tk must run on the main thread on macOS; the HTTP handler runs in a worker.
+    script = (
+        'import json, tkinter as tk; from tkinter import filedialog; '
+        'root = tk.Tk(); root.withdraw(); '
+        'path = filedialog.askdirectory(title="Choose project directory", mustexist=True); '
+        'root.destroy(); print(json.dumps(path))'
+    )
+    try:
+        result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, encoding='utf-8')
+        if result.returncode:
+            raise RuntimeError('Could not open the directory picker. Enter the project directory manually.')
+        return json.loads(result.stdout)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError('Could not open the directory picker. Enter the project directory manually.') from exc
 
 
 CHAT_INITIAL_MESSAGE_LIMIT = 200
@@ -961,7 +980,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {'error': 'Request rejected.'})
             return
         if self.path not in ('/api/messages', '/api/command', '/api/task', '/api/findings', '/api/reset-role',
-                             '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode', '/api/open-project', '/api/remove-project', '/api/project-settings', '/api/stop-chat', '/api/stop-coordinator', '/api/stop-role', '/api/pause-after-role', '/api/resume-chat-queue'):
+                             '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode', '/api/open-project', '/api/choose-project-directory', '/api/remove-project', '/api/project-settings', '/api/stop-chat', '/api/stop-coordinator', '/api/stop-role', '/api/pause-after-role', '/api/resume-chat-queue'):
             self._json(404, {'error': 'Not found.'})
             return
         try:
@@ -999,6 +1018,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Project overview is unavailable.')
                 self.server.registry.remove(data.get('project_dir'))
                 self._json(200, {'removed': True})
+                return
+            if self.path == '/api/choose-project-directory':
+                self._json(200, {'project_dir': choose_project_directory()})
                 return
             if self.path == '/api/open-project':
                 if self.server.registry is None:
