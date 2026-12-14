@@ -12,9 +12,11 @@ body { margin: 0; height: 100dvh; display: flex; flex-direction: column; }
 header { position: relative; background: var(--surface); border-bottom: 1px solid var(--border); padding: 16px max(24px, calc((100vw - 860px)/2)); padding-inline-end: max(50px, calc((100vw - 860px)/2)); display: flex; align-items: center; justify-content: space-between; gap: 20px; }
 header h1 { font-size: 17px; margin: 0; font-weight: 700; }
 header p { color: var(--muted); font-size: 13px; margin: 4px 0 0; }
-main { flex: 1; overflow-y: auto; padding: 28px 24px; }
-#history { max-width: 812px; margin: auto; display: flex; flex-direction: column; gap: 0; }
+main { flex: 1; overflow-y: auto; padding: 28px 24px 12px; }
+#history { max-width: 812px; min-height: 100%; margin: auto; display: flex; flex-direction: column; gap: 0; }
 .chat-message-list, .chat-activity-list { display: flex; flex-direction: column; gap: 24px; }
+.chat-activity-list { margin-top: auto; padding-top: 32px; }
+.chat-activity-list:empty { padding-top: 0; }
 #older-status { max-width: 812px; margin: 0 auto 16px; color: var(--muted); text-align: center; font-size: 12px; }
 .empty { margin: 12vh auto 0; text-align: center; color: var(--soft); line-height: 1.6; }
 .turn { max-width: 100%; }
@@ -53,7 +55,15 @@ main { flex: 1; overflow-y: auto; padding: 28px 24px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2s; } }
 footer { background: var(--surface); border-top: 1px solid var(--border); padding: 16px 24px 20px; }
-footer form { max-width: 812px; margin: auto; border: 1px solid var(--form-border); border-radius: 12px; padding: 12px; box-shadow: 0 3px 16px #273b5c0b; }
+footer form { width: calc(100% + 26px); max-width: 838px; margin: auto; border: 1px solid var(--form-border); border-radius: 12px; padding: 12px; box-shadow: 0 3px 16px #273b5c0b; }
+.message-editor { position: relative; }
+#file-suggestions { position: absolute; z-index: 10; left: 0; bottom: calc(100% + 8px); width: min(520px, 100%); max-height: min(320px, 45dvh); overflow-y: auto; padding: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 30px #0004; }
+#file-suggestions[hidden] { display: none; }
+.file-suggestion { display: flex; align-items: center; gap: 12px; width: 100%; margin: 0; padding: 8px 10px; color: var(--text); background: transparent; text-align: left; font-size: 13px; font-weight: 400; }
+.file-suggestion:hover, .file-suggestion[aria-selected="true"] { background: var(--icon-hover); }
+.file-suggestion-path { min-width: 0; flex: 1; overflow-wrap: anywhere; font-family: ui-monospace, Consolas, monospace; }
+.file-suggestion-kind { flex: none; color: var(--muted); font-size: 11px; }
+.file-suggestion-status { margin: 4px 8px; color: var(--muted); font-size: 12px; }
 textarea { display: block; width: 100%; min-height: 70px; max-height: 30vh; resize: vertical; border: 0; outline: 0; font: inherit; color: inherit; background: transparent; }
 textarea::placeholder { color: var(--soft); }
 .actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px; }
@@ -138,6 +148,7 @@ dialog::backdrop { background: #0009; }
 .task-actions { display: flex; gap: 8px; margin: 12px 0; }
 .task-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.5; }
 #reset-dialog, #force-reset-dialog { width: min(460px, 92vw); }
+#codex-approval-dialog { width: min(480px, 92vw); padding: 16px; }
 #prompts-dialog, #project-settings-dialog { width: min(720px, 92vw); }
 :is(#reset-dialog, #force-reset-dialog, #prompts-dialog, #project-settings-dialog) { padding: 16px; }
 :is(#reset-dialog, #force-reset-dialog, #prompts-dialog, #project-settings-dialog) h2 { margin: 0 0 6px; font-size: 17px; }
@@ -145,6 +156,10 @@ dialog::backdrop { background: #0009; }
 #reset-roles legend { margin-bottom: 4px; }
 #reset-dialog > p, #prompts-path, #project-settings-path { margin: 0 0 8px; overflow-wrap: anywhere; }
 :is(#reset-dialog, #force-reset-dialog, #prompts-dialog, #project-settings-dialog) .task-actions { margin: 8px 0 0; }
+#codex-approval-dialog h2 { margin: 0 0 8px; font-size: 17px; }
+#codex-approval-dialog p { line-height: 1.5; }
+#codex-approval-actions { justify-content: flex-end; }
+#codex-approval-status { min-height: 1.4em; color: var(--muted); }
 #prompts-status:not(:empty), #reset-status:not(:empty) { margin: 8px 0 0; }
 :is(#prompts-path, #project-settings-path, #prompts-status, #reset-status):empty { display: none; }
 #project-settings-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
@@ -215,9 +230,9 @@ dialog::backdrop { background: #0009; }
 </style>
 </head>
 <body>
-<header><div><div class="chat-title"><h1>Agent orchestrator</h1><details id="chat-view-menu" hidden><summary aria-label="Message view: All messages"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg><span>All messages</span></summary><div id="chat-view-options"><button type="button" data-chat-view="mixed">All messages</button><button type="button" data-chat-view="workflow">Orchestrator messages</button><button type="button" data-chat-view="conversation">Communicator messages</button></div></details><label id="message-search-wrap" class="message-search" hidden><span class="sr-only">Search messages</span><input id="message-search" type="search" maxlength="200" placeholder="Search messages…" autocomplete="off"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"></circle><path d="m16 16 4.2 4.2"></path></svg></label></div><p id="project-label">Projects</p></div><div class="header-actions"><button type="button" id="open-tasks">Tasks</button><details class="menu actions-menu"><summary>Actions</summary><div class="menu-panel"><div class="menu-buttons"><button type="button" data-command="/resume">Resume work</button><button type="button" data-command="/catchup">Catch up</button><button type="button" data-command="/pause">Pause</button><button type="button" data-command="/pause after task">Pause after task</button><button type="button" data-command="/status">Status</button></div><p>Double-click a command to insert a template; use Tab to move between fields.</p><p data-template="catchup" tabindex="0" role="button"><code>/catchup #028</code> · verify implemented tasks through a queue boundary</p><p data-template="resume" tabindex="0" role="button"><code>/resume</code> · resume stopped work or continue the queue</p><p data-template="resume-role" tabindex="0" role="button"><code>/resume @reviewer #008</code> · resume a task with a role</p><p data-template="start" tabindex="0" role="button"><code>/start @worker #008 instructions</code> · start a role with guidance</p><p data-template="message" tabindex="0" role="button"><code>/message @reviewer text</code> · queue guidance for a role</p><p data-template="messages" tabindex="0" role="button"><code>/messages</code> · inspect queued guidance</p><p data-template="resetlimit" tabindex="0" role="button"><code>/resetlimit 008</code> · reset review limits for a stopped task</p><p data-template="resetlimit-latest" tabindex="0" role="button"><code>/resetlimit latest</code> · reset the most recently worked-on task’s limits</p><p data-template="delete" tabindex="0" role="button"><code>/delete ID</code> · remove queued guidance</p><p data-template="edit" tabindex="0" role="button"><code>/edit ID text</code> · change queued guidance</p><p>Roles: worker, reviewer, independent_reviewer, coordinator.</p></div></details><details class="menu project-menu"><summary aria-label="Project menu" title="Project menu"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></summary><div class="menu-panel"><button type="button" id="open-overview">Projects</button><button type="button" id="open-prompts">Agent instructions…</button><button type="button" id="open-agent-intelligence">Agent intelligence…</button><button type="button" id="open-workflow-mode">Workflow mode…</button><button type="button" id="open-config">Config…</button><button type="button" id="open-reset">Reset roles…</button><button type="button" id="open-history">History…</button></div></details></div><button id="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"><svg id="moon-icon" aria-hidden="true" viewBox="0 0 24 24" hidden><path d="M20.5 14.1A8.5 8.5 0 0 1 9.9 3.5 8.5 8.5 0 1 0 20.5 14.1Z"/></svg><svg id="sun-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg></button></header>
+<header><div><div class="chat-title"><h1>Agent orchestrator</h1><details id="chat-view-menu" hidden><summary aria-label="Message view: All messages"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg><span>All messages</span></summary><div id="chat-view-options"><button type="button" data-chat-view="mixed">All messages</button><button type="button" data-chat-view="workflow">Orchestrator messages</button><button type="button" data-chat-view="conversation">Communicator messages</button></div></details><label id="message-search-wrap" class="message-search" hidden><span class="sr-only">Search messages</span><input id="message-search" type="search" maxlength="200" placeholder="Search messages…" autocomplete="off"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"></circle><path d="m16 16 4.2 4.2"></path></svg></label></div><p id="project-label">Projects</p></div><div class="header-actions"><button type="button" id="open-tasks">Tasks</button><details class="menu actions-menu"><summary>Actions</summary><div class="menu-panel"><div class="menu-buttons"><button type="button" data-command="/resume">Resume work</button><button type="button" data-command="/catchup">Catch up</button><button type="button" data-command="/pause">Pause</button><button type="button" data-command="/pause after task">Pause after task</button><button type="button" data-command="/status">Status</button></div><p>Double-click a command to insert a template; use Tab to move between fields.</p><p data-template="catchup" tabindex="0" role="button"><code>/catchup #028</code> · verify implemented tasks through a queue boundary</p><p data-template="resume" tabindex="0" role="button"><code>/resume</code> · resume stopped work or continue the queue</p><p data-template="resume-role" tabindex="0" role="button"><code>/resume @reviewer #008</code> · resume a task with a role</p><p data-template="start" tabindex="0" role="button"><code>/start @worker #008 instructions</code> · start a role with guidance</p><p data-template="pause-task" tabindex="0" role="button"><code>/pause #008</code> · pause after the selected task finishes</p><p data-template="message" tabindex="0" role="button"><code>/message @reviewer text</code> · queue guidance for a role</p><p data-template="messages" tabindex="0" role="button"><code>/messages</code> · inspect queued guidance</p><p data-template="resetlimit" tabindex="0" role="button"><code>/resetlimit 008</code> · reset review limits for a stopped task</p><p data-template="resetlimit-latest" tabindex="0" role="button"><code>/resetlimit latest</code> · reset the most recently worked-on task’s limits</p><p data-template="delete" tabindex="0" role="button"><code>/delete ID</code> · remove queued guidance</p><p data-template="edit" tabindex="0" role="button"><code>/edit ID text</code> · change queued guidance</p><p>Roles: worker, reviewer, independent_reviewer, coordinator.</p></div></details><details class="menu project-menu"><summary aria-label="Project menu" title="Project menu"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></summary><div class="menu-panel"><button type="button" id="open-overview">Projects</button><button type="button" id="open-prompts">Agent instructions…</button><button type="button" id="open-agent-intelligence">Agent intelligence…</button><button type="button" id="open-workflow-mode">Workflow mode…</button><button type="button" id="open-config">Config…</button><button type="button" id="open-reset">Reset roles…</button><button type="button" id="open-history">History…</button></div></details></div><button id="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"><svg id="moon-icon" aria-hidden="true" viewBox="0 0 24 24" hidden><path d="M20.5 14.1A8.5 8.5 0 0 1 9.9 3.5 8.5 8.5 0 1 0 20.5 14.1Z"/></svg><svg id="sun-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg></button></header>
 <main id="scroll"><section id="overview"><h2>Projects</h2><p class="task-meta">Choose a project to continue, or enter a directory to open another.</p><form id="project-form"><div class="project-path-wrap"><input id="project-path" aria-label="Project directory" placeholder="Project directory" required><button type="button" id="choose-project-directory" aria-label="Browse for project directory" title="Browse for project directory">···</button></div><button type="submit">Open project</button></form><p id="overview-status" role="status"></p><div id="project-list"></div></section><div id="older-status" role="status" hidden></div><div id="history" hidden aria-live="polite"><div id="chat-message-list" class="chat-message-list"><p class="empty">Start a conversation with the Communicator.</p></div><div id="chat-activities" class="chat-activity-list"></div></div></main>
-<footer hidden><form id="form"><textarea id="message" aria-label="Message to Communicator" placeholder="Write a message to Communicator…" maxlength="100000"></textarea><div class="actions"><div class="recipient-line"><span id="status">Enter to send · Shift+Enter for a new line</span><label for="recipient">Recipient</label><select id="recipient"><option value="communicator">Communicator</option><option value="worker">Worker</option><option value="working_reviewer">Reviewer</option><option value="independent_reviewer">Independent reviewer</option><option value="coordinator">Coordinator</option><option value="decision_maker">Decision maker</option></select></div><div class="composer-buttons"><button id="resume-chat-queue" type="button" hidden>Resume queued</button><button id="pause-role" type="button" aria-label="Pause after role" title="Pause after role" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button><button id="stop-role" type="button" aria-label="Interrupt role" title="Interrupt role" hidden>■</button><button id="stop-chat" type="button" aria-label="Interrupt response" title="Interrupt response" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg></button><button id="send" type="submit" aria-label="Send message" title="Send message"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div></div></form></footer>
+<footer hidden><form id="form"><div class="message-editor"><div id="file-suggestions" role="listbox" aria-label="Project files" hidden></div><textarea id="message" aria-label="Message to Communicator" placeholder="Write a message to Communicator…" maxlength="100000" aria-autocomplete="list" aria-expanded="false" aria-controls="file-suggestions"></textarea></div><div class="actions"><div class="recipient-line"><span id="status">Enter to send · Shift+Enter for a new line</span><label for="recipient">Recipient</label><select id="recipient"><option value="communicator">Communicator</option><option value="worker">Worker</option><option value="working_reviewer">Reviewer</option><option value="independent_reviewer">Independent reviewer</option><option value="coordinator">Coordinator</option><option value="decision_maker">Decision maker</option></select></div><div class="composer-buttons"><button id="resume-chat-queue" type="button" hidden>Resume queued</button><button id="pause-role" type="button" aria-label="Pause after role" title="Pause after role" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button><button id="stop-role" type="button" aria-label="Interrupt role" title="Interrupt role" hidden>■</button><button id="stop-chat" type="button" aria-label="Interrupt response" title="Interrupt response" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg></button><button id="send" type="submit" aria-label="Send message" title="Send message"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div></div></form></footer>
 <dialog id="pause-role-dialog" aria-label="Pause scheduled"><p id="pause-role-text"></p><button id="close-pause-role" type="button">OK</button></dialog>
 <dialog id="tasks-dialog"><div class="task-head"><h2>Tasks</h2><button type="button" id="close-tasks">Close</button></div><div class="task-layout"><nav class="task-list" aria-label="Tasks"><details id="task-sort-menu"><summary id="task-sort" aria-label="Sort tasks: number ascending" title="Sort tasks"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M7 12h10m-7 5h4"/></svg><span id="task-sort-label">Number A–Z</span></summary><div id="task-sort-options" aria-label="Task sort modes"></div></details><div id="task-list"></div></nav><section id="task-detail" class="task-detail"><p>Select a task to view its details.</p></section></div></dialog>
 <dialog id="history-dialog" aria-labelledby="history-title"><div class="task-head"><h2 id="history-title">History</h2><button type="button" id="close-history">Close</button></div><div class="task-layout"><nav class="task-list" aria-label="History filters and tasks"><label for="history-search">Search communications</label><input id="history-search" type="search" placeholder="Search keyword"><fieldset id="history-roles"><legend>Agent roles</legend><label><input type="checkbox" value="worker"> Worker</label><label><input type="checkbox" value="working_reviewer"> Reviewer</label><label><input type="checkbox" value="independent_reviewer"> Independent reviewer</label><label><input type="checkbox" value="coordinator"> Coordinator</label><label><input type="checkbox" value="decision_maker"> Decision maker</label></fieldset><p class="task-meta">No roles selected shows all roles.</p><div id="history-tasks"></div></nav><section id="history-detail" class="task-detail" aria-live="polite"><p>Select a task to view its communications.</p></section></div></dialog>
@@ -267,6 +282,15 @@ dialog::backdrop { background: #0009; }
     </div>
   </form>
   <div id="project-settings-status" role="status"></div>
+</dialog>
+<dialog id="codex-approval-dialog" aria-labelledby="codex-approval-title" aria-describedby="codex-approval-message">
+  <h2 id="codex-approval-title"></h2>
+  <p id="codex-approval-message"></p>
+  <div class="task-actions" id="codex-approval-actions">
+    <button type="button" id="codex-approval-allow"></button>
+    <button type="button" id="codex-approval-decline">Not now</button>
+  </div>
+  <p id="codex-approval-status" role="status"></p>
 </dialog>
 <dialog id="reset-dialog" aria-labelledby="reset-title">
   <h2 id="reset-title">Reset roles</h2>
@@ -600,6 +624,7 @@ function configFields(data) {
   field(run, 'auto_commit', 'Automatically commit completed tasks', 'checkbox', 'Commits when the selected mode finishes; the message identifies any pending review or tests. The working tree must have been clean at task start or at a later checkpoint. All changes present at completion are included.');
   field(run, 'schedule', 'Task scheduling', 'select', '', [['', 'Default (fixed order)'], ['fixed', 'Fixed order'], ['dependencies', 'Dependencies']]);
   field(run, 'portable_config', 'Keep paths portable', 'checkbox', 'Prevent the runner from saving resolved paths and command-line overrides into the project config.');
+  field(run, 'codex_skip_git_repo_check', 'Allow Codex outside a Git repository', 'checkbox', 'When enabled, Codex calls use --skip-git-repo-check. This is saved for this project and takes effect immediately; Git-based features still require a Git repository.');
   field(run, 'independent_reviewer_sandbox', 'Independent reviewer sandbox', 'select', 'Inherited setting currently: ' + data.effective_sandbox, [['', 'Inherit global setting'], ['workspace-write', 'Workspace write'], ['read-only', 'Read only']]);
   const limits = section('Review and sessions');
   field(limits, 'max_worker_loops', 'Maximum unfinished-work continuations and reviewer correction cycles', 'number', 'The separate worker handoff limit is in Workflow mode.');
@@ -681,10 +706,12 @@ document.querySelector('#open-config').addEventListener('click', () =>
   openProjectSettings('/api/project-settings', 'Config', 'Save'));
 settingsClose.addEventListener('click', () => requestDialogClose(settingsDialog));
 settingsDialog.addEventListener('cancel', event => { if (settingsSaving) event.preventDefault(); });
-settingsFields.addEventListener('input', () => {
+function markProjectSettingsChanged() {
   settingsSave.disabled = false;
   settingsStatus.textContent = '';
-});
+}
+settingsFields.addEventListener('input', markProjectSettingsChanged);
+settingsFields.addEventListener('change', markProjectSettingsChanged);
 document.querySelector('#project-settings-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (settingsSave.disabled) return;
@@ -977,10 +1004,21 @@ const stopChat = document.querySelector('#stop-chat'), stopRole = document.query
 const pauseRole = document.querySelector('#pause-role'), recipient = document.querySelector('#recipient');
 const independentRecipient = recipient.querySelector('[value="independent_reviewer"]');
 const pauseRoleDialog = document.querySelector('#pause-role-dialog'), pauseRoleText = document.querySelector('#pause-role-text');
+const codexApprovalDialog = document.querySelector('#codex-approval-dialog');
+const codexApprovalTitle = document.querySelector('#codex-approval-title');
+const codexApprovalMessage = document.querySelector('#codex-approval-message');
+const codexApprovalAllow = document.querySelector('#codex-approval-allow');
+const codexApprovalDecline = document.querySelector('#codex-approval-decline');
+const codexApprovalStatus = document.querySelector('#codex-approval-status');
 const resumeChatQueue = document.querySelector('#resume-chat-queue');
+const fileSuggestions = document.querySelector('#file-suggestions');
 let busy = false, sending = false, stoppingChat = false, stopError = '', projectOpen = false;
 let lastChatState = null;
+let activeCodexApproval = null, codexApprovalSubmitting = false;
 let renderedContentKey = null, renderedMessageSignatures = [], renderedTurns = [], renderedActivityKey = null;
+let fileSuggestionEntries = [], fileSuggestionIndex = -1, fileSuggestionRequest = 0;
+let fileSuggestionTimer = null, fileSuggestionContext = null, suppressFileSuggestionRefresh = false;
+let selectedDirectoryMention = null;
 let chatMessages = [], loadedMessageStart = 0, loadedMessageEnd = 0;
 let chatMessagesLoaded = false, loadedOlderMessages = false, loadingOlderMessages = false, refreshInFlight = false, olderLoadError = '';
 let olderLoadArmed = true;
@@ -1016,7 +1054,40 @@ document.addEventListener('keydown', event => {
 const overview = document.querySelector('#overview'), overviewStatus = document.querySelector('#overview-status');
 const projectList = document.querySelector('#project-list'), projectLabel = document.querySelector('#project-label');
 const footer = document.querySelector('footer'), headerActions = document.querySelectorAll('#open-tasks, .menu, #chat-view-menu');
+const DRAFT_SAVE_DELAY_MS = 10000, DRAFT_STORAGE_PREFIX = 'agent-orchestrator:chat-draft:';
+let draftProjectPath = null, draftSaveTimer = null;
+function draftStorageKey(projectPath) { return DRAFT_STORAGE_PREFIX + encodeURIComponent(projectPath); }
+function saveDraft(projectPath = draftProjectPath) {
+  if (!projectPath) return;
+  try {
+    const key = draftStorageKey(projectPath);
+    if (input.value) localStorage.setItem(key, input.value);
+    else localStorage.removeItem(key);
+  } catch (_) {}
+}
+function saveCurrentDraft() {
+  clearTimeout(draftSaveTimer);
+  saveDraft();
+}
+function restoreProjectDraft(projectPath) {
+  draftProjectPath = projectPath;
+  try { input.value = localStorage.getItem(draftStorageKey(projectPath)) || ''; }
+  catch (_) { input.value = ''; }
+}
+function clearProjectDraft(projectPath = draftProjectPath) {
+  clearTimeout(draftSaveTimer);
+  if (!projectPath) return;
+  try { localStorage.removeItem(draftStorageKey(projectPath)); } catch (_) {}
+}
+function scheduleDraftSave() {
+  clearTimeout(draftSaveTimer);
+  if (!projectOpen || !draftProjectPath) return;
+  draftSaveTimer = setTimeout(() => saveDraft(), DRAFT_SAVE_DELAY_MS);
+}
 async function showOverview() {
+  saveCurrentDraft();
+  draftProjectPath = null;
+  closeFileSuggestions();
   projectOpen = false; overview.hidden = false; history.hidden = true; footer.hidden = true;
   clearTimeout(searchTimer); searchRequest++;
   messageSearchWrap.hidden = true; olderStatus.hidden = true;
@@ -1052,13 +1123,15 @@ async function openProject(path) {
   } catch (error) { overviewStatus.textContent = error.message; }
 }
 async function showProject(path) {
+  saveCurrentDraft();
+  closeFileSuggestions();
   renderedContentKey = null; renderedMessageSignatures = []; renderedTurns = []; renderedActivityKey = null;
   chatMessages = []; loadedMessageStart = loadedMessageEnd = 0;
   chatMessagesLoaded = loadedOlderMessages = loadingOlderMessages = false;
   olderLoadError = ''; olderLoadArmed = true;
   clearTimeout(searchTimer); searchRequest++; activeSearchQuery = ''; searchResults = null; searchMatchCount = 0; searchError = '';
   messageSearch.value = ''; messageSearchWrap.hidden = false;
-  input.value = ''; projectLabel.textContent = path;
+  restoreProjectDraft(path); projectLabel.textContent = path;
   overview.hidden = true; history.hidden = false; footer.hidden = false;
   headerActions.forEach(element => element.hidden = false); projectOpen = true; await refresh();
 }
@@ -1102,6 +1175,7 @@ const commandTemplates = {
   catchup: {text: '/catchup # ', fields: [{after: '#', optional: true}]},
   'resume-role': {text: '/resume @ # ', fields: [{after: '@'}, {after: '#', optional: true}]},
   start: {text: '/start @ # ', fields: [{after: '@'}, {after: '#', optional: true}, {end: true}]},
+  'pause-task': {text: '/pause # ', fields: [{after: '#', optional: true}]},
   message: {text: '/message @ ', fields: [{after: '@'}, {end: true}]},
   messages: {text: '/messages', fields: []},
   delete: {text: '/delete ID', fields: [{after: '/delete ', length: 2}]},
@@ -1145,6 +1219,151 @@ input.addEventListener('input', () => {
     snippet.fields[i].start += delta; snippet.fields[i].end += delta;
   }
   snippet.previous = value;
+});
+function currentFileMention() {
+  const cursor = input.selectionStart;
+  if (cursor === null || input.selectionEnd !== cursor || isCommand(input.value)) return null;
+  const start = input.value.lastIndexOf('@', cursor - 1);
+  if (start < 0) return null;
+  const previous = input.value[start - 1] || '';
+  if (previous && /[A-Za-z0-9_]/.test(previous)) return null;
+  const next = input.value[cursor] || '';
+  if (next && !/\s/.test(next)) return null;
+  const query = input.value.slice(start + 1, cursor);
+  if (query.includes('\n') || query.includes('\r')) return null;
+  if (/\s/.test(query)) {
+    const selectedPath = selectedDirectoryMention;
+    if (!selectedPath || selectedPath.start !== start || !query.startsWith(selectedPath.path) ||
+        /\s/.test(query.slice(selectedPath.path.length))) return null;
+  }
+  return {start, end: cursor, query};
+}
+function closeFileSuggestions() {
+  clearTimeout(fileSuggestionTimer);
+  fileSuggestionRequest++;
+  fileSuggestionContext = null;
+  fileSuggestionEntries = [];
+  fileSuggestionIndex = -1;
+  selectedDirectoryMention = null;
+  fileSuggestions.hidden = true;
+  input.setAttribute('aria-expanded', 'false');
+  input.removeAttribute('aria-activedescendant');
+}
+function updateFileSuggestionSelection() {
+  [...fileSuggestions.querySelectorAll('.file-suggestion')].forEach((button, index) => {
+    const selected = index === fileSuggestionIndex;
+    button.setAttribute('aria-selected', String(selected));
+    if (selected) input.setAttribute('aria-activedescendant', button.id);
+  });
+  if (fileSuggestionIndex < 0) input.removeAttribute('aria-activedescendant');
+  fileSuggestions.querySelector('.file-suggestion[aria-selected="true"]')?.scrollIntoView({block: 'nearest'});
+}
+function renderFileSuggestions(items, hasMore) {
+  fileSuggestions.replaceChildren();
+  fileSuggestionEntries = items;
+  fileSuggestionIndex = items.length ? 0 : -1;
+  if (!items.length) {
+    const empty = document.createElement('p'); empty.className = 'file-suggestion-status';
+    empty.textContent = 'No matching project files or folders.';
+    fileSuggestions.append(empty);
+  } else {
+    for (const [index, entry] of items.entries()) {
+      const button = document.createElement('button');
+      button.type = 'button'; button.className = 'file-suggestion'; button.id = 'file-suggestion-' + index;
+      button.setAttribute('role', 'option'); button.tabIndex = -1;
+      const path = document.createElement('span'); path.className = 'file-suggestion-path'; path.textContent = entry.path;
+      const kind = document.createElement('span'); kind.className = 'file-suggestion-kind';
+      kind.textContent = entry.kind === 'directory' ? 'Folder' : 'File';
+      button.append(path, kind);
+      button.addEventListener('mousedown', event => event.preventDefault());
+      button.addEventListener('click', () => applyFileSuggestion(index));
+      fileSuggestions.append(button);
+    }
+    if (hasMore) {
+      const hint = document.createElement('p'); hint.className = 'file-suggestion-status';
+      hint.textContent = 'Showing the first 50 matches. Add more of the name or path to narrow the search.';
+      fileSuggestions.append(hint);
+    }
+  }
+  fileSuggestions.hidden = false;
+  input.setAttribute('aria-expanded', 'true');
+  updateFileSuggestionSelection();
+}
+function scheduleFileSuggestions() {
+  if (suppressFileSuggestionRefresh) return;
+  const context = currentFileMention();
+  if (!context) { closeFileSuggestions(); return; }
+  fileSuggestionContext = context;
+  clearTimeout(fileSuggestionTimer);
+  fileSuggestionEntries = []; fileSuggestionIndex = -1;
+  fileSuggestions.replaceChildren();
+  const loading = document.createElement('p'); loading.className = 'file-suggestion-status';
+  loading.textContent = 'Searching project files…'; fileSuggestions.append(loading);
+  fileSuggestions.hidden = false; input.setAttribute('aria-expanded', 'true');
+  input.removeAttribute('aria-activedescendant');
+  const request = ++fileSuggestionRequest;
+  fileSuggestionTimer = setTimeout(async () => {
+    try {
+      const data = await taskRequest('/api/search-project-files?q=' + encodeURIComponent(context.query));
+      const current = currentFileMention();
+      if (request !== fileSuggestionRequest || !current || current.start !== context.start || current.query !== context.query) return;
+      renderFileSuggestions(data.items, data.has_more);
+    } catch (error) {
+      if (request !== fileSuggestionRequest) return;
+      fileSuggestionEntries = []; fileSuggestionIndex = -1; fileSuggestions.replaceChildren();
+      const message = document.createElement('p'); message.className = 'file-suggestion-status';
+      message.textContent = error.message; fileSuggestions.append(message);
+      fileSuggestions.hidden = false; input.setAttribute('aria-expanded', 'true');
+      input.removeAttribute('aria-activedescendant');
+    }
+  }, 140);
+}
+function applyFileSuggestion(index) {
+  const context = currentFileMention(), entry = fileSuggestionEntries[index];
+  if (!context || !entry) { closeFileSuggestions(); return; }
+  const before = input.value.slice(0, context.start);
+  const after = input.value.slice(context.end);
+  const mention = '@' + entry.path + (entry.kind === 'file' && !/^\s/.test(after) ? ' ' : '');
+  input.value = before + mention + after;
+  const cursor = before.length + mention.length;
+  input.setSelectionRange(cursor, cursor);
+  closeFileSuggestions();
+  if (entry.kind === 'directory') selectedDirectoryMention = {start: context.start, path: entry.path};
+  suppressFileSuggestionRefresh = entry.kind !== 'directory';
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  suppressFileSuggestionRefresh = false;
+  input.focus();
+}
+function handleFileSuggestionKeydown(event) {
+  if (fileSuggestions.hidden) return false;
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (!fileSuggestionEntries.length) return false;
+    event.preventDefault();
+    const delta = event.key === 'ArrowDown' ? 1 : -1;
+    fileSuggestionIndex = (fileSuggestionIndex + delta + fileSuggestionEntries.length) % fileSuggestionEntries.length;
+    updateFileSuggestionSelection();
+    return true;
+  }
+  if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && fileSuggestionEntries.length) {
+    event.preventDefault(); applyFileSuggestion(fileSuggestionIndex); return true;
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault(); closeFileSuggestions(); return true;
+  }
+  return false;
+}
+input.addEventListener('input', scheduleFileSuggestions);
+input.addEventListener('click', scheduleFileSuggestions);
+input.addEventListener('keyup', event => {
+  if (event.key === 'Tab' || event.key === 'Escape' ||
+      (fileSuggestions.hidden === false && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))) return;
+  scheduleFileSuggestions();
+});
+document.addEventListener('click', event => {
+  if (!input.contains(event.target) && !fileSuggestions.contains(event.target)) closeFileSuggestions();
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !fileSuggestions.hidden) closeFileSuggestions();
 });
 function nextTemplateField(event) {
   if (!snippet || event.key !== 'Tab' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return false;
@@ -1325,6 +1544,7 @@ function renderActivities(state) {
 }
 function render(state) {
   lastChatState = state;
+  syncCodexApproval(state);
   olderStatus.hidden = !state.has_older_messages || Boolean(activeSearchQuery || messageSearch.value.trim());
   olderStatus.textContent = loadingOlderMessages ? 'Loading older messages…' : olderLoadError || 'Scroll up to load 50 older messages';
   const signatures = state.messages.map(messageSignature);
@@ -1362,6 +1582,48 @@ function render(state) {
   resumeChatQueue.hidden = !communicator || state.busy || !state.queued_messages;
   status.textContent = stopError || (state.pause_after_role ? 'Will pause after ' + (state.pause_after_role === 'working_reviewer' ? 'reviewer' : state.pause_after_role.replaceAll('_', ' ')) : state.pause_after_task ? 'Will pause after the current task finishes' : communicator && state.busy && state.chat_cancellable === false ? 'Finishing the current response…' : communicator && state.busy ? 'Press Enter to queue a follow-up' : state.workflow_running ? 'Use /message @role to send guidance directly' : 'Enter to send · Shift+Enter for a new line');
 }
+function syncCodexApproval(state) {
+  const request = state.pending_codex_approval;
+  if (!request) {
+    activeCodexApproval = null;
+    if (codexApprovalDialog.open) codexApprovalDialog.close();
+    return;
+  }
+  if (codexApprovalDialog.open && activeCodexApproval === request.id) return;
+  activeCodexApproval = request.id;
+  codexApprovalSubmitting = false;
+  codexApprovalAllow.disabled = codexApprovalDecline.disabled = false;
+  codexApprovalStatus.textContent = '';
+  if (request.kind === 'skip_git_repo_check') {
+    codexApprovalTitle.textContent = 'Work without a Git repository?';
+    codexApprovalMessage.textContent = 'Codex could not start because this project is outside a Git repository. Allow Codex to continue without the Git repository check? This saves the setting for this project and retries the message that failed.';
+    codexApprovalAllow.textContent = 'Allow without Git and retry';
+  } else {
+    codexApprovalTitle.textContent = 'Trust this project?';
+    codexApprovalMessage.textContent = 'Codex could not start because this project is not trusted. Trust it and retry the message that failed? Codex records trusted projects in its own user configuration.';
+    codexApprovalAllow.textContent = 'Trust and retry';
+  }
+  if (!codexApprovalDialog.open) codexApprovalDialog.showModal();
+}
+codexApprovalDialog.addEventListener('cancel', event => event.preventDefault());
+async function resolveCodexApproval(approve) {
+  if (!activeCodexApproval || codexApprovalSubmitting) return;
+  codexApprovalSubmitting = true;
+  codexApprovalAllow.disabled = codexApprovalDecline.disabled = true;
+  codexApprovalStatus.textContent = approve ? 'Saving and retrying the failed message…' : 'Saving…';
+  try {
+    await postSettings('/api/resolve-codex-approval', {id: activeCodexApproval, approve});
+    codexApprovalDialog.close();
+    activeCodexApproval = null;
+    await refresh();
+  } catch (error) {
+    codexApprovalStatus.textContent = error.message;
+    codexApprovalSubmitting = false;
+    codexApprovalAllow.disabled = codexApprovalDecline.disabled = false;
+  }
+}
+codexApprovalAllow.addEventListener('click', () => resolveCodexApproval(true));
+codexApprovalDecline.addEventListener('click', () => resolveCodexApproval(false));
 function scheduleMessageSearch(delay = 1000) {
   clearTimeout(searchTimer);
   const query = messageSearch.value.trim();
@@ -1424,6 +1686,7 @@ recipient.addEventListener('change', () => { stopError = ''; if (lastChatState) 
 messageSearch.addEventListener('input', () => scheduleMessageSearch());
 function isCommand(text) { return text.trimStart().startsWith('/'); }
 input.addEventListener('input', () => { send.disabled = sending; if (stopError) { stopError = ''; if (lastChatState) render(lastChatState); } });
+input.addEventListener('input', scheduleDraftSave);
 async function refresh() {
   if (!projectOpen || refreshInFlight) return;
   refreshInFlight = true;
@@ -1464,9 +1727,9 @@ async function sendText(text) {
   finally { sending = false; send.disabled = false; }
 }
 form.addEventListener('submit', async event => {
-  event.preventDefault(); const text = input.value;
+  event.preventDefault(); closeFileSuggestions(); const text = input.value;
   const outgoing = recipient.value === 'communicator' || isCommand(text) ? text : '/message @' + recipient.value + ' ' + text;
-  if (text.trim() && await sendText(outgoing) && input.value === text) { input.value = ''; snippet = null; send.disabled = false; }
+  if (text.trim() && await sendText(outgoing) && input.value === text) { clearProjectDraft(); input.value = ''; snippet = null; send.disabled = false; }
 });
 resumeChatQueue.addEventListener('click', async () => {
   resumeChatQueue.disabled = true;
@@ -1504,7 +1767,10 @@ document.querySelectorAll('[data-command]').forEach(button => button.addEventLis
   document.querySelector('.menu').open = false;
   sendText(button.dataset.command);
 }));
-input.addEventListener('keydown', event => { if (nextTemplateField(event)) return; if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); } });
+input.addEventListener('keydown', event => {
+  if (handleFileSuggestionKeydown(event) || nextTemplateField(event)) return;
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); }
+});
 startup(); setInterval(refresh, 500);
 </script>
 </body>

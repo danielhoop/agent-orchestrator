@@ -15,6 +15,48 @@ import agent_orchestrator as runner
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_missing_rollout_replaces_workflow_role_session(self):
+        for role, phase in [('worker', 'implement'), ('working_reviewer', 'working_review'),
+                            ('independent_reviewer', 'independent_review'), ('decision_maker', 'make_decision')]:
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as directory:
+                history = Path(directory)
+                config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+                registry = {'roles': {role: {'id': 'old', 'tasks': 0}}}
+                calls = []
+                def call(*args, **kwargs):
+                    calls.append((args[2], dict(args[4]['roles'])))
+                    if len(calls) == 1:
+                        runner.save(history / '0001-attempt.json', {'status': 'failed', 'role': role,
+                                    'phase': phase, 'session_id': 'old'})
+                        (history / '0001-stderr.txt').write_text('thread/resume: no rollout found for thread id old', encoding='utf-8')
+                        raise runner.CallFailed('missing rollout')
+                    return 'PASS\nCompleted.'
+                with patch.object(runner, 'call', side_effect=call), patch.object(runner, 'emit_workflow_event') as event:
+                    self.assertEqual(runner.invoke([], role, 'Task instructions', config, registry,
+                                                  history / 'sessions.json', history, phase), ('PASS', 'Completed.'))
+                event.assert_called_once()
+                self.assertEqual(event.call_args.args[0], 'system')
+                self.assertIn('new session', event.call_args.args[1])
+                self.assertEqual(calls[1][1], {})
+                self.assertIn(str(history), calls[1][0])
+                self.assertEqual(registry['replacements'][0]['old_session_id'], 'old')
+
+    def test_interrupted_attempt_with_mismatched_session_recovers_without_reusing_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = Path(directory)
+            attempt = {'phase': 'implement', 'role': 'worker', 'status': 'started', 'session_id': 'original'}
+            runner.save(history / '0001-attempt.json', attempt)
+            registry = {'roles': {'worker': {'id': 'different', 'tasks': 0}}}
+            path = history / 'sessions.json'
+            with patch.object(runner, 'emit_workflow_event') as event:
+                result, previous, _ = runner.recover_attempt(history, 0, 'implement', 'worker', registry, path)
+            event.assert_called_once()
+            self.assertEqual(event.call_args.args[0], 'system')
+            self.assertEqual(result, attempt)
+            self.assertIsNone(previous)
+            self.assertNotIn('worker', registry['roles'])
+            self.assertEqual(json.loads(path.read_text())['replacements'][0]['attempt_session_id'], 'original')
+
     def test_independent_reviewer_sandbox_global_and_project_precedence(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

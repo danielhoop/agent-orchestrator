@@ -30,6 +30,24 @@ class BrowserLaunchTests(unittest.TestCase):
 
 
 class ChatServiceTests(unittest.TestCase):
+    def test_project_file_search_caches_index_for_one_minute(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {'task_dir': str(root / 'tasks'), 'orch_history_dir': str(root / 'history'),
+                      'project_dir': str(root)}
+            service = web.ChatService(SimpleNamespace(), config)
+            (root / 'first.txt').write_text('first', encoding='utf-8')
+            with patch.object(web.time, 'monotonic', return_value=100):
+                self.assertEqual([item['path'] for item in service.search_project_files('first')['items']], ['first.txt'])
+            (root / 'first.txt').unlink()
+            (root / 'second.txt').write_text('second', encoding='utf-8')
+            with patch.object(web.time, 'monotonic', return_value=159):
+                self.assertEqual(service.search_project_files('second')['items'], [])
+                self.assertEqual([item['path'] for item in service.search_project_files('first')['items']], ['first.txt'])
+            with patch.object(web.time, 'monotonic', return_value=160):
+                self.assertEqual([item['path'] for item in service.search_project_files('second')['items']], ['second.txt'])
+                self.assertEqual(service.search_project_files('first')['items'], [])
+
     def test_role_pause_replacement_and_independent_reviewer_setting(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -370,6 +388,32 @@ class ChatServiceTests(unittest.TestCase):
             self.assertEqual(call.call_args.args[4]['roles']['communicator']['id'], 'chat')
             self.assertEqual(call.call_args.args[5], service.communicator_session)
             self.assertEqual(json.loads(service.session.read_bytes())['roles']['coordinator']['id'], 'existing')
+
+    def test_missing_rollout_retries_in_new_session_with_recent_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {'task_dir': str(root / 'tasks'), 'orch_history_dir': str(root / 'history'),
+                      'project_dir': str(root), 'roles': {'coordinator': {'model': 'x', 'reasoning_effort': 'low'}}}
+            service = web.ChatService(SimpleNamespace(codex='codex'), config)
+            runner.save(service.communicator_session, {'roles': {'communicator': {'id': 'old', 'tasks': 0}}})
+            service.messages = [{'role': 'user', 'text': 'Earlier question'},
+                                {'role': 'communicator', 'text': 'Earlier answer'},
+                                {'role': 'user', 'text': 'Current question'}]
+            calls = []
+            def fake_call(*args, **kwargs):
+                calls.append((args[2], dict(args[4]['roles'])))
+                if len(calls) == 1:
+                    runner.save(service.call_history / '0001-attempt.json', {'status': 'failed'})
+                    (service.call_history / '0001-stderr.txt').write_text(
+                        'thread/resume failed: no rollout found for thread id old', encoding='utf-8')
+                    raise runner.CallFailed('failed')
+                return 'OK'
+            with patch.object(runner, 'executable_command', return_value=['codex']), patch.object(runner, 'call', side_effect=fake_call):
+                self.assertEqual(service._invoke('Current question'), ('OK', None))
+            self.assertEqual(calls[1][1], {})
+            self.assertIn('Earlier answer', calls[1][0])
+            self.assertIn('Current question', calls[1][0])
+            self.assertEqual(json.loads(service.communicator_session.read_text())['replacements'][0]['old_session_id'], 'old')
 
     def test_communicator_reset_restarts_session_and_loads_updated_prompts(self):
         with tempfile.TemporaryDirectory() as directory:

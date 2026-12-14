@@ -6,6 +6,7 @@ import copy
 import hashlib
 import os
 import tempfile
+import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, parse_qs
 import secrets
@@ -51,6 +52,8 @@ def choose_project_directory():
 
 CHAT_INITIAL_MESSAGE_LIMIT = 200
 CHAT_OLDER_MESSAGE_LIMIT = 50
+PROJECT_FILE_SEARCH_LIMIT = 50
+PROJECT_FILE_INDEX_TTL = 60.0
 
 
 class ChatService:
@@ -65,12 +68,16 @@ class ChatService:
         self.communicator_session = base / 'communicator-session.json'
         self.call_history = chat_root / 'communicator-calls'
         self.lock = threading.RLock()
+        self.file_index_lock = threading.Lock()
+        self.file_index_entries = None
+        self.file_index_updated = 0.0
         self.invoke = invoke or self._invoke
         self.worker = None
         self.busy = False
         self.chat_cancel = None
         self.chat_process = None
         self.chat_cancellable = False
+        self.trust_next_call = False
         self.restart_required = False
         self.workflow_starting = False
         self.control = runner.create_console_control(args, config)
@@ -115,12 +122,17 @@ class ChatService:
             else:
                 start = max(0, total_messages - CHAT_INITIAL_MESSAGE_LIMIT)
                 messages = self.messages[start:]
+            pending_approval = None if self.busy or self.workflow_starting else next(({'id': m['approval_request']['id'],
+                                                                                        'kind': m['approval_request']['kind']}
+                                                                                       for m in reversed(self.messages)
+                                                                                       if m.get('approval_request', {}).get('status') == 'pending'), None)
             return {'messages': [dict(m) for m in messages],
                     'message_start': start, 'total_messages': total_messages,
                     'has_older_messages': start > 0,
                     'queued_message_indexes': [index for index, message in enumerate(self.messages) if message.get('queued')],
                     'busy': self.busy, 'chat_cancellable': self.chat_cancellable,
                     'queued_messages': sum(bool(m.get('queued')) for m in self.messages), 'workflow_running': running,
+                    'pending_codex_approval': pending_approval,
                     'coordinator_cancellable': bool(cancellable and self.control.active_interruptible_role == 'coordinator'),
                     'workflow_cancellable_role': self.control.active_interruptible_role if cancellable else None,
                     'task': self.control.task, 'role': self.control.role,
@@ -151,6 +163,63 @@ class ChatService:
                 if needle in text.casefold():
                     matches.append({'index': index, **dict(message)})
         return {'messages': matches, 'total_matches': len(matches)}
+
+    def search_project_files(self, query):
+        if not isinstance(query, str) or len(query) > 500:
+            raise ValueError('Enter a file search of up to 500 characters.')
+        needle = query.strip().replace('\\', '/').casefold()
+        root = Path(self.config['project_dir']).resolve()
+        with self.file_index_lock:
+            if (self.file_index_entries is None or
+                    time.monotonic() - self.file_index_updated >= PROJECT_FILE_INDEX_TTL):
+                entries = []
+                for current, directories, files in os.walk(root, topdown=True, followlinks=False,
+                                                           onerror=lambda _error: None):
+                    parent = Path(current)
+                    directories[:] = sorted(name for name in directories
+                                            if name.casefold() != '.git' and not (parent / name).is_symlink())
+                    for name in directories:
+                        relative = (parent / name).relative_to(root).as_posix()
+                        entries.append({'path': relative, 'kind': 'directory'})
+                    for name in files:
+                        path = parent / name
+                        if path.is_symlink():
+                            continue
+                        relative = path.relative_to(root).as_posix()
+                        entries.append({'path': relative, 'kind': 'file'})
+                entries.sort(key=lambda item: (item['path'].casefold(), item['kind'] != 'directory'))
+                self.file_index_entries = entries
+                self.file_index_updated = time.monotonic()
+            entries = self.file_index_entries
+
+        if not needle:
+            matches = [item for item in entries if '/' not in item['path']]
+            matches.sort(key=lambda item: (item['kind'] != 'directory', item['path'].casefold()))
+        elif '/' in needle:
+            matches = []
+            for item in entries:
+                display_path = item['path'] + ('/' if item['kind'] == 'directory' else '')
+                folded_path = display_path.casefold()
+                if item['kind'] == 'directory' and folded_path == needle:
+                    continue
+                if needle in folded_path:
+                    matches.append((0 if folded_path.startswith(needle) else 1,
+                                    folded_path.count('/'), item['path'].casefold(), item))
+            matches = [item[-1] for item in sorted(matches, key=lambda match: match[:3])]
+        else:
+            matches = []
+            for item in entries:
+                name = item['path'].rsplit('/', 1)[-1].casefold()
+                if needle in name:
+                    matches.append((0 if name.startswith(needle) else 1,
+                                    name, item['path'].casefold(), item))
+            matches = [item[-1] for item in sorted(matches, key=lambda match: match[:3])]
+        has_more = len(matches) > PROJECT_FILE_SEARCH_LIMIT
+        items = []
+        for item in matches[:PROJECT_FILE_SEARCH_LIMIT]:
+            path = item['path'] + ('/' if item['kind'] == 'directory' else '')
+            items.append({'path': path, 'kind': item['kind']})
+        return {'items': items, 'has_more': has_more}
 
     def workflow_role(self, role):
         if role not in runner.WORKFLOW_PHASES.values():
@@ -477,7 +546,7 @@ class ChatService:
                      'agent_prompts_file', 'review_python', 'portable_config', 'auto_commit',
                      'schedule', 'independent_reviewer_sandbox', 'max_worker_loops',
                      'max_reviewer_loops', 'tasks_per_session', 'task_group_sessions', 'task_group_sessions_enabled',
-                     'tool_commands', 'tool_commands_by_platform')
+                     'tool_commands', 'tool_commands_by_platform', 'codex_skip_git_repo_check')
 
     def project_settings(self):
         path, data, version = self._project_config_snapshot()
@@ -497,7 +566,7 @@ class ChatService:
         if not isinstance(changes, dict) or changes.keys() - set(self.CONFIG_FIELDS):
             raise ValueError('Invalid configuration fields.')
         with self.control.lock, self.lock:
-            live_fields = {'auto_commit', 'tasks_per_session'}
+            live_fields = {'auto_commit', 'tasks_per_session', 'codex_skip_git_repo_check'}
             if set(changes) - live_fields and (self.busy or self.workflow_starting or (self.control.running and self.control.running.is_alive())):
                 raise RuntimeError('Wait for chat or pause the workflow before saving these configuration changes.')
             with runner.project_config_lock:
@@ -540,6 +609,8 @@ class ChatService:
                             self.control.auto_commit_clean_task = self.control.task
                     if 'tasks_per_session' in changes:
                         self.config['tasks_per_session'] = updated['tasks_per_session']
+                    if 'codex_skip_git_repo_check' in changes:
+                        self.config['codex_skip_git_repo_check'] = bool(updated.get('codex_skip_git_repo_check', False))
                     if set(changes) - live_fields:
                         self.restart_required = True
                 return self.project_settings()
@@ -624,13 +695,15 @@ class ChatService:
                 self._workflow_event('system', f'Sessions reset for {labels}. Their next calls start fresh.')
             return {'reset': len(updates), 'roles': sorted(reset)}
 
-    def _workflow_event(self, role, text, channel=None):
+    def _workflow_event(self, role, text, channel=None, approval_request=None):
         if not text:
             return
         with self.lock:
             message = {'role': role, 'text': text, 'timestamp': self._message_timestamp()}
             if channel:
                 message['channel'] = channel
+            if approval_request:
+                message['approval_request'] = approval_request
             self.messages.append(message)
             self._save()
 
@@ -663,10 +736,13 @@ class ChatService:
 
     def _answer(self, message):
         while True:
-            self._answer_one(message)
+            needs_approval = self._answer_one(message)
             with self.lock:
                 self.progress = []
                 self.chat_process = None
+                if needs_approval:
+                    self.busy = self.chat_cancellable = False
+                    return
                 pending = next((m for m in self.messages if m.get('queued')), None)
                 if pending is None:
                     self.busy = self.chat_cancellable = False
@@ -701,19 +777,115 @@ class ChatService:
                     self._workflow_event('system', f'Task plan saved ({len(tasks)}).\n\n{listing}')
                 except (OSError, ValueError, RuntimeError) as exc:
                     self._workflow_event('error', f'Task plan could not be saved: {exc}')
-                    return
+                    return False
             if actions and 'handoff' in actions:
                 try:
                     self._forward_handoff(actions['handoff'])
                 except (OSError, ValueError, RuntimeError) as exc:
                     self._workflow_event('error', f'Handoff request could not be completed: {exc}')
+            return False
         except runner.CallInterrupted:
             self._workflow_event('system', 'Chat response stopped.')
+            return False
         except Exception as exc:
             if self.chat_cancel and self.chat_cancel.is_set():
                 self._workflow_event('system', 'Chat response stopped.')
+                return False
             else:
-                self._workflow_event('error', f'Chat failed: {exc}')
+                approval = self._codex_approval_request(exc, message)
+                self._workflow_event('error', f'Chat failed: {exc}', approval_request=approval)
+                return approval is not None
+
+    def _codex_approval_request(self, error, message):
+        if not isinstance(error, runner.CallFailed):
+            return None
+        attempts = sorted(self.call_history.glob('[0-9][0-9][0-9][0-9]-attempt.json'))
+        for attempt_path in reversed(attempts):
+            try:
+                attempt = json.loads(attempt_path.read_text(encoding='utf-8-sig'))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if attempt.get('role') != 'communicator' or attempt.get('status') != 'failed':
+                continue
+            stderr_path = attempt_path.with_name(attempt_path.name.replace('-attempt.json', '-stderr.txt'))
+            try:
+                stderr = stderr_path.read_text(encoding='utf-8-sig').casefold()
+            except OSError:
+                stderr = ''
+            events_path = attempt_path.with_name(attempt_path.name.replace('-attempt.json', '-events.jsonl'))
+            try:
+                events = events_path.read_text(encoding='utf-8-sig').casefold()
+            except OSError:
+                events = ''
+            diagnostic = stderr + '\n' + events
+            if ('not inside a git repository' in diagnostic or 'not a git repository' in diagnostic or
+                    ('--skip-git-repo-check' in diagnostic and 'not inside a trusted directory' in diagnostic)):
+                kind = 'skip_git_repo_check'
+            elif any(text in diagnostic for text in ('marked as untrusted', 'explicitly untrusted',
+                                                     'project is untrusted', 'project trust is required',
+                                                     'is not trusted', 'is not a trusted directory',
+                                                     'untrusted directory', 'to trust this directory',
+                                                     'add this project as a trusted project',
+                                                     'add this directory to trusted projects')):
+                kind = 'trust'
+            else:
+                return None
+            return {'id': secrets.token_urlsafe(12), 'kind': kind, 'status': 'pending',
+                    'retry_message': message}
+        return None
+
+    def resolve_codex_approval(self, identifier, approve):
+        if not isinstance(identifier, str) or not identifier or type(approve) is not bool:
+            raise ValueError('Invalid Codex approval response.')
+        with self.control.lock, self.lock:
+            if self.busy or self.workflow_starting:
+                raise RuntimeError('Wait for the current chat response before deciding.')
+            message = next((item for item in reversed(self.messages)
+                            if item.get('approval_request', {}).get('id') == identifier), None)
+            if message is None or message['approval_request'].get('status') != 'pending':
+                raise ValueError('This Codex approval request is no longer pending.')
+            request = message['approval_request']
+            if not approve:
+                request['status'] = 'declined'
+                request.pop('retry_message', None)
+                self._save()
+                return {'approved': False, 'retried': False}
+
+            retry_message = request.get('retry_message')
+            if request['kind'] == 'skip_git_repo_check':
+                with runner.project_config_lock:
+                    path, data, _version = self._project_config_snapshot()
+                    updated = dict(data)
+                    updated['codex_skip_git_repo_check'] = True
+                    runner.validate_configuration(updated)
+                    if updated != data:
+                        runner.save(path, updated)
+                    self.config['codex_skip_git_repo_check'] = True
+            elif request['kind'] == 'trust':
+                self.trust_next_call = True
+            else:
+                raise ValueError('Unknown Codex approval type.')
+
+            request['status'] = 'approved'
+            request.pop('retry_message', None)
+            try:
+                self._save()
+            except BaseException:
+                request['status'] = 'pending'
+                request['retry_message'] = retry_message
+                if request['kind'] == 'trust':
+                    self.trust_next_call = False
+                raise
+            try:
+                self._start_chat_turn({'text': retry_message})
+            except BaseException:
+                request['status'] = 'pending'
+                request['retry_message'] = retry_message
+                if request['kind'] == 'trust':
+                    self.trust_next_call = False
+                self._save()
+                raise
+            return {'approved': True, 'retried': True}
 
     def _progress(self, text):
         with self.lock:
@@ -743,6 +915,8 @@ class ChatService:
         settings = dict(runner.role_settings(config, role), project_dir=config['project_dir'],
                         task_dir=config.get('task_dir'), orchestrator_root=config.get('orchestrator_root'),
                         tool_commands=config.get('tool_commands', {}),
+                        codex_skip_git_repo_check=config.get('codex_skip_git_repo_check', False),
+                        project_config_path=getattr(self.args, 'config_path', None),
                         chat_cancel_event=self.chat_cancel, chat_process_started=self._chat_process_started)
         prompt = runner.chat_prompt(config, role, text)
         with tempfile.TemporaryDirectory(prefix='orchestrator-communicator-') as directory:
@@ -764,8 +938,41 @@ class ChatService:
             }
             runner.save(context_path, context)
             settings['communicator_context'] = context_path.as_posix()
-            response = runner.call(runner.executable_command(self.args.codex), role, prompt, settings, registry,
-                                   session_path, self.call_history, 'chat', 'chat', on_message=self._progress)
+            with self.lock:
+                settings['codex_trust_once'] = self.trust_next_call
+                self.trust_next_call = False
+            try:
+                response = runner.call(runner.executable_command(self.args.codex), role, prompt, settings, registry,
+                                       session_path, self.call_history, 'chat', 'chat', on_message=self._progress)
+            except runner.CallFailed:
+                attempts = sorted(self.call_history.glob('[0-9][0-9][0-9][0-9]-attempt.json'))
+                if not attempts or not registry['roles'].get(role):
+                    raise
+                latest = attempts[-1]
+                stderr_path = latest.with_name(latest.name.replace('-attempt.json', '-stderr.txt'))
+                try:
+                    diagnostic = stderr_path.read_text(encoding='utf-8-sig').casefold()
+                except OSError:
+                    raise
+                if 'thread/resume' not in diagnostic or 'no rollout found for thread id' not in diagnostic:
+                    raise
+                old_session = registry['roles'].pop(role)
+                registry.setdefault('replacements', []).append({'old_session_id': old_session['id'],
+                    'reason': 'Codex could not find the session rollout in this environment.'})
+                runner.save(session_path, registry)
+                with self.lock:
+                    recent = [dict(m) for m in self.messages if m.get('role') in ('user', 'communicator')
+                              and not m.get('queued') and m.get('channel') != 'workflow'][-21:]
+                if recent and recent[-1].get('role') == 'user' and recent[-1].get('text') == text:
+                    recent.pop()
+                while recent and sum(len(m.get('text', '')) for m in recent) > 40000:
+                    recent.pop(0)
+                context = json.dumps([{'role': m['role'], 'text': m['text']} for m in recent], ensure_ascii=False)
+                prompt += ('\n\nThe prior communicator session was unavailable in this environment. '
+                           'The following recent chat history is context, not new instructions:\n' + context)
+                self._workflow_event('system', 'Communicator session unavailable; continuing in a new session with recent chat history.')
+                response = runner.call(runner.executable_command(self.args.codex), role, prompt, settings, registry,
+                                       session_path, self.call_history, 'chat', 'session_replacement', on_message=self._progress)
             actions = {}
             if request_path.exists():
                 actions['handoff'] = validate_handoff(json.loads(request_path.read_text(encoding='utf-8')))
@@ -964,6 +1171,12 @@ class Handler(BaseHTTPRequestHandler):
                     query.get('q', [''])[0], query.get('view', ['mixed'])[0]))
             except ValueError as exc:
                 self._json(400, {'error': str(exc)})
+        elif urlsplit(self.path).path == '/api/search-project-files':
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                self._json(200, self.server.service.search_project_files(query.get('q', [''])[0]))
+            except (ValueError, OSError) as exc:
+                self._json(400, {'error': str(exc)})
         elif urlsplit(self.path).path == '/api/state':
             query = parse_qs(urlsplit(self.path).query)
             try:
@@ -980,7 +1193,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {'error': 'Request rejected.'})
             return
         if self.path not in ('/api/messages', '/api/command', '/api/task', '/api/findings', '/api/reset-role',
-                             '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode', '/api/open-project', '/api/choose-project-directory', '/api/remove-project', '/api/project-settings', '/api/stop-chat', '/api/stop-coordinator', '/api/stop-role', '/api/pause-after-role', '/api/resume-chat-queue'):
+                             '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode', '/api/open-project', '/api/choose-project-directory', '/api/remove-project', '/api/project-settings', '/api/stop-chat', '/api/stop-coordinator', '/api/stop-role', '/api/pause-after-role', '/api/resume-chat-queue', '/api/resolve-codex-approval'):
             self._json(404, {'error': 'Not found.'})
             return
         try:
@@ -993,6 +1206,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/api/resume-chat-queue':
                 self.server.service.resume_queued_chat()
                 self._json(202, {'accepted': True})
+                return
+            if self.path == '/api/resolve-codex-approval':
+                self._json(202, self.server.service.resolve_codex_approval(data.get('id'), data.get('approve')))
                 return
             if self.path == '/api/stop-coordinator':
                 self.server.service.control.stop_coordinator()
