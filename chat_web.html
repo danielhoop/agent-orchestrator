@@ -168,7 +168,8 @@ dialog::backdrop { background: #0009; }
 .config-section legend { font-weight: 700; padding: 0 8px 0 0; }
 .config-row { display: grid; gap: 4px; margin: 10px 0; }
 .config-toggle-heading { display: flex; align-items: center; min-height: 28px; }
-.config-toggle-heading label { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; }
+.config-checkbox-label { display: inline-flex; align-items: center; gap: 8px; width: fit-content; font-weight: 600; cursor: pointer; }
+.config-checkbox-label input[type=checkbox] { flex: none; margin: 0; }
 .config-row input:not([type=checkbox]), .config-row select, .config-row textarea { width: 100%; min-width: 0; color: var(--text); background: var(--bg); border: 1px solid var(--form-border); border-radius: 7px; padding: 8px; font: inherit; }
 .config-row textarea { min-height: 90px; font-family: ui-monospace, monospace; }
 .config-row .task-meta { margin: 0 !important; }
@@ -192,8 +193,11 @@ dialog::backdrop { background: #0009; }
 #prompt-target { max-width: 100%; padding: 6px; }
 #prompt-preview { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #prompt-text { field-sizing: content; min-height: 3lh; max-height: min(48dvh, 360px); margin-top: 8px; padding: 8px; border: 1px solid var(--form-border); border-radius: 8px; }
-#task-editor, #findings-editor { min-height: 340px; width: 100%; background: var(--bg); border: 1px solid var(--form-border); border-radius: 8px; padding: 12px; font-family: ui-monospace, monospace; }
+#task-editor, .findings-editor { width: 100%; background: var(--bg); border: 1px solid var(--form-border); border-radius: 8px; padding: 12px; font-family: ui-monospace, monospace; }
+#task-editor { min-height: 340px; }
+.findings-editor { display: block; min-height: 180px; resize: vertical; margin: 8px 0 16px; }
 .task-review { border-top: 1px solid var(--border); margin-top: 18px; padding-top: 8px; }
+.task-review .finding-text { margin: 8px 0 16px; }
 @media (max-width: 600px) { .task-layout { display: flex; flex-direction: column; } .task-list { max-height: min(150px, 30dvh); border-right: 0; border-bottom: 1px solid var(--border); } }
 #theme-toggle { position: absolute; inset-block-start: 4px; inset-inline-end: 4px; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; color: var(--muted); background: transparent; border: 0; }
 #theme-toggle:hover { color: var(--text); }
@@ -595,7 +599,13 @@ function configFields(data) {
     else if (type === 'json') input.value = initial == null ? '' : JSON.stringify(initial, null, 2);
     else input.value = initial == null ? '' : String(initial);
     if (type === 'number') { input.min = key === 'tasks_per_session' ? '1' : '0'; input.step = '1'; input.required = true; }
-    row.append(labelEl, input);
+    if (type === 'checkbox') {
+      labelEl.className = 'config-checkbox-label';
+      labelEl.prepend(input);
+      row.append(labelEl);
+    } else {
+      row.append(labelEl, input);
+    }
     if (help) { const hint = document.createElement('p'); hint.className = 'task-meta'; hint.textContent = help; row.append(hint); }
     parent.append(row); controls.set(key, {input, type, initial});
   }
@@ -604,7 +614,7 @@ function configFields(data) {
     const heading = document.createElement('div'); heading.className = 'config-toggle-heading';
     const toggle = document.createElement('input'); toggle.type = 'checkbox'; toggle.id = 'config-' + toggleKey;
     const toggleInitial = values[toggleKey] !== false; toggle.checked = toggleInitial;
-    const labelEl = document.createElement('label'); labelEl.htmlFor = toggle.id;
+    const labelEl = document.createElement('label'); labelEl.htmlFor = toggle.id; labelEl.className = 'config-checkbox-label';
     labelEl.append(toggle, document.createTextNode(toggleLabel)); heading.append(labelEl);
     const input = document.createElement('textarea'); input.id = 'config-' + key; input.setAttribute('aria-label', label);
     input.value = values[key] == null ? '' : JSON.stringify(values[key], null, 2);
@@ -846,23 +856,56 @@ function renderTask() {
     actions.append(taskButton('Discard', () => { taskEditing = false; renderTask(); }));
   } else if (!findingsEditing) actions.append(taskButton('Edit', () => { taskEditing = true; renderTask(); }));
   taskDetail.append(content);
-  const findings = document.createElement('section'); findings.className = 'task-review';
+  const findings = document.createElement('section'); findings.className = 'task-review turn';
   const heading = document.createElement('h3'); heading.textContent = 'Review findings'; findings.append(heading);
+  let notesEditor = null;
+  const reviewEditors = [];
+  function findingText(value, label) {
+    const text = document.createElement(findingsEditing ? 'textarea' : markdown ? 'div' : 'pre');
+    if (findingsEditing) {
+      text.className = 'findings-editor';
+      text.value = value || '';
+      text.setAttribute('aria-label', label);
+    } else {
+      text.className = 'text finding-text';
+      const content = value || '(No current notes)';
+      if (markdown) text.innerHTML = markdown.render(content);
+      else text.textContent = content;
+    }
+    return text;
+  }
   if (selectedTask.has_state) {
     const label = document.createElement('strong'); label.textContent = 'Current review notes for the next agent'; findings.append(label);
-    const text = document.createElement(findingsEditing ? 'textarea' : 'pre');
-    if (findingsEditing) { text.id = 'findings-editor'; text.value = selectedTask.feedback; text.setAttribute('aria-label', 'Review notes'); }
-    else text.textContent = selectedTask.feedback || '(No current notes)';
+    const text = findingText(selectedTask.feedback, 'Current review notes');
+    if (findingsEditing) notesEditor = text;
     findings.append(text);
+  }
+  for (const review of selectedTask.reviews) {
+    const label = document.createElement('strong');
+    label.textContent = review.role.replaceAll('_', ' ') + ' · attempt ' + review.attempt;
+    const text = findingText(review.text, label.textContent);
+    if (findingsEditing) reviewEditors.push({review, text});
+    findings.append(label, text);
+  }
+  if (!selectedTask.has_state && !selectedTask.reviews.length) {
+    const empty = document.createElement('p'); empty.textContent = 'No recorded review findings.'; findings.append(empty);
+  }
+  if (selectedTask.has_state || selectedTask.reviews.length) {
     const controls = document.createElement('div'); controls.className = 'task-actions';
     if (findingsEditing) {
-      controls.append(taskButton('Save findings', async () => { try { selectedTask = await taskRequest('/api/findings', {method:'POST', headers:{'Content-Type':'application/json','X-Chat-Token':token}, body:JSON.stringify({id:selectedTask.task.id, content:text.value, version:selectedTask.feedback_version})}); findingsEditing = false; renderTask(); await loadTasks(); } catch (error) { alert(error.message); } }));
-      controls.append(taskButton('Discard findings', () => { findingsEditing = false; renderTask(); }));
+      controls.append(taskButton('Save', async () => {
+        try {
+          const reviews = reviewEditors.map(({review, text}) => ({attempt:review.attempt, version:review.version, text:text.value}));
+          selectedTask = await taskRequest('/api/findings', {method:'POST', headers:{'Content-Type':'application/json','X-Chat-Token':token},
+            body:JSON.stringify({id:selectedTask.task.id, content:notesEditor ? notesEditor.value : null,
+              version:notesEditor ? selectedTask.feedback_version : null, reviews})});
+          findingsEditing = false; renderTask(); await loadTasks();
+        } catch (error) { alert(error.message); }
+      }));
+      controls.append(taskButton('Discard', () => { findingsEditing = false; renderTask(); }));
     } else if (!taskEditing) controls.append(taskButton('Edit findings', () => { findingsEditing = true; renderTask(); }));
     findings.append(controls);
   }
-  for (const review of selectedTask.reviews) { const label = document.createElement('strong'); label.textContent = review.role.replaceAll('_', ' ') + ' · attempt ' + review.attempt; const text = document.createElement('pre'); text.textContent = review.text; findings.append(label, text); }
-  if (!selectedTask.has_state && !selectedTask.reviews.length) { const empty = document.createElement('p'); empty.textContent = 'No recorded review findings.'; findings.append(empty); }
   taskDetail.append(findings);
 
 }

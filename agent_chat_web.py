@@ -5,6 +5,7 @@ import json
 import copy
 import hashlib
 import os
+import re
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -349,37 +350,87 @@ class ChatService:
         state = json.loads(state_bytes.decode('utf-8-sig')) if state_bytes else {}
         reviews = []
         for path in sorted(history.glob('[0-9][0-9][0-9][0-9]-attempt.json')):
-            attempt = json.loads(path.read_text(encoding='utf-8-sig'))
-            if attempt.get('role') in ('working_reviewer', 'independent_reviewer') and attempt.get('response'):
-                reviews.append({'role': attempt['role'], 'text': attempt['response'], 'attempt': path.name[:4]})
+            attempt_bytes = path.read_bytes()
+            attempt = json.loads(attempt_bytes.decode('utf-8-sig'))
+            if (attempt.get('role') in ('working_reviewer', 'independent_reviewer') and
+                    (attempt.get('response') or attempt.get('response_edits'))):
+                reviews.append({'role': attempt['role'], 'text': attempt['response'], 'attempt': path.name[:4],
+                                'version': hashlib.sha256(attempt_bytes).hexdigest()})
         markdown = content.decode('utf-8-sig')
         return {'task': entry, 'content': markdown, 'editable_content': markdown,
                 'version': hashlib.sha256(content).hexdigest(),
                 'feedback': state.get('feedback', ''), 'feedback_version': hashlib.sha256(state_bytes).hexdigest(), 'has_state': bool(state_bytes), 'reviews': reviews}
 
-    def save_findings(self, identifier, content, version):
-        if not isinstance(content, str) or not isinstance(version, str) or len(content) > 1000000:
+    def save_findings(self, identifier, content, version, reviews=None):
+        if ((content is not None and (not isinstance(content, str) or len(content) > 1000000)) or
+                (version is not None and not isinstance(version, str)) or
+                (content is None) != (version is None) or
+                (content is None and reviews is None)):
             raise ValueError('Invalid review findings.')
+        if reviews is not None and not isinstance(reviews, list):
+            raise ValueError('Invalid reviewer responses.')
+        if any(not isinstance(item, dict) or not isinstance(item.get('attempt'), str) or
+               not re.fullmatch(r'\d{4}', item['attempt']) or not isinstance(item.get('version'), str) or
+               not isinstance(item.get('text'), str) or len(item['text']) > 1000000 for item in reviews or []):
+            raise ValueError('Invalid reviewer responses.')
         with self.lock:
             if self.busy or self.workflow_starting or (self.control.running and self.control.running.is_alive()):
                 raise RuntimeError('Wait for the active chat or pause the workflow before saving findings.')
             folder, base, entry = self._task_entry(identifier)
             task = folder / entry['file']
-            path = base / task.stem / 'state.json'
-            if not path.exists():
+            history = base / task.stem
+            state_path = history / 'state.json'
+            state = None
+            if content is not None and not state_path.exists():
                 raise ValueError('No workflow feedback exists for this task yet.')
-            current = path.read_bytes()
-            if hashlib.sha256(current).hexdigest() != version:
-                raise RuntimeError('Review findings changed on disk. Reload the task before saving.')
-            state = json.loads(current.decode('utf-8-sig'))
-            if state.get('in_progress') or 'agent_result' in state or state.get('delivery'):
-                raise RuntimeError('Recover the interrupted call before editing findings.')
-            previous = state.get('feedback', '')
-            if content != previous:
-                state.setdefault('feedback_edits', []).append({'previous': previous, 'updated': content})
-                state['feedback'] = content
-                state.pop('pending_findings_change', None)
-                runner.save(path, state)
+            if state_path.exists():
+                current_state = state_path.read_bytes()
+                if content is not None and hashlib.sha256(current_state).hexdigest() != version:
+                    raise RuntimeError('Review findings changed on disk. Reload the task before saving.')
+                state = json.loads(current_state.decode('utf-8-sig'))
+                if state.get('in_progress') or 'agent_result' in state or state.get('delivery'):
+                    raise RuntimeError('Recover the interrupted call before editing findings.')
+
+            review_updates = []
+            if reviews is not None:
+                if len({item['attempt'] for item in reviews}) != len(reviews):
+                    raise ValueError('Reviewer attempt numbers must be unique.')
+                current_review_paths = {
+                    path.name[:4]: path for path in history.glob('[0-9][0-9][0-9][0-9]-attempt.json')
+                    if not path.is_symlink()
+                }
+                submitted_numbers = {item['attempt'] for item in reviews}
+                existing_review_numbers = set()
+                for number, path in current_review_paths.items():
+                    attempt_bytes = path.read_bytes()
+                    attempt = json.loads(attempt_bytes.decode('utf-8-sig'))
+                    if (attempt.get('role') in ('working_reviewer', 'independent_reviewer') and
+                            (attempt.get('response') or attempt.get('response_edits'))):
+                        existing_review_numbers.add(number)
+                        update = next((item for item in reviews if item['attempt'] == number), None)
+                        if update is None:
+                            raise RuntimeError('Reviewer responses changed on disk. Reload the task before saving.')
+                        if hashlib.sha256(attempt_bytes).hexdigest() != update['version']:
+                            raise RuntimeError('Reviewer responses changed on disk. Reload the task before saving.')
+                        if attempt['response'] != update['text']:
+                            attempt.setdefault('response_edits', []).append(
+                                {'previous': attempt['response'], 'updated': update['text']})
+                            attempt['response'] = update['text']
+                            review_updates.append((path, attempt))
+                if submitted_numbers != existing_review_numbers:
+                    raise RuntimeError('Reviewer responses changed on disk. Reload the task before saving.')
+
+            if state is not None and content is not None:
+                previous = state.get('feedback', '')
+                if content != previous:
+                    state.setdefault('feedback_edits', []).append({'previous': previous, 'updated': content})
+                    state['feedback'] = content
+                    state.pop('pending_findings_change', None)
+            # Validate every submitted version before writing, then use atomic file replacements.
+            for path, attempt in review_updates:
+                runner.save(path, attempt)
+            if state is not None and content is not None and content != previous:
+                runner.save(state_path, state)
             return self.task(identifier)
 
     def save_task(self, identifier, content, version):
@@ -1198,7 +1249,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if length <= 0 or length > 500000:
+            limit = 10000000 if self.path == '/api/findings' else 500000
+            if length <= 0 or length > limit:
                 raise ValueError('Invalid request size.')
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
@@ -1267,7 +1319,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.service.reset_role(data.get('role')))
                 return
             if self.path == '/api/findings':
-                result = self.server.service.save_findings(data.get('id', ''), data.get('content'), data.get('version'))
+                result = self.server.service.save_findings(
+                    data.get('id', ''), data.get('content'), data.get('version'), data.get('reviews'))
                 self._json(200, result)
                 return
             elif self.path == '/api/task':
