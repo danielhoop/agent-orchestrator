@@ -1,18 +1,18 @@
 # Set up tasks for Agent Orchestrator
 
-Read the target project's instructions before planning. Agree on the scope with the user, then break the work into tasks small enough to implement and verify independently.
+Read the target project's instructions before planning. Agree on the scope with the user, then break the work into tasks small enough to implement and verify independently. In the GUI, discuss or draft the plan in Communicator chat first. Save a batch only when the user explicitly asks to create tasks, and leave starting the workflow to the user unless they also request it.
 
 ## Prepare the project
 
-The default orchestrator root is **.agent_orch/** in the project. It contains **agent_orch_tasks/**, **agent_orch_config.json**, **agent_orch_prompts.json**, and **.agent_orch_history/**. An existing project config can set different locations.
+The default orchestrator root is **.agent_orch/** in the project. It contains **agent_orch_tasks/**, **agent_orch_config.json**, and the **.agent_orch_history/** location. The instructions editor can create **agent_orch_prompts.json** there when overrides are saved. An existing project config can set different locations.
 
-To initialize the defaults, open the web interface from a sibling checkout. Use python3 in WSL.
+To initialize the defaults, open the web interface from a sibling checkout. Use `python3` in WSL or Linux.
 
 ~~~powershell
 python ..\agent-orchestrator\agent_orchestrator.py web --project "C:\path\to\project"
 ~~~
 
-The project directory must already exist. Web startup creates a missing default config and task folder. To prepare the project without the web interface, copy the example config from the orchestrator root into the project if the project has no config and create the default agent_orch_tasks/ folder under .agent_orch/. Set schedule to "dependencies" when preparing a new queue. Use the task and history paths from the selected config for existing projects.
+The project directory must already exist. Web startup creates a missing default config and task folder. To prepare the project without the web interface, copy the example config from the orchestrator checkout to `.agent_orch/agent_orch_config.json` if the project has no config, and create the default `agent_orch_tasks/` folder under `.agent_orch/`. Set schedule to "dependencies" when preparing a new queue. Use the task and history paths from the selected config for existing projects.
 
 ## Write each task
 
@@ -42,8 +42,8 @@ Explain any project conventions, meaningful constraints, and manual verification
 
 In dependency scheduling, the live **tasks.json** inventory is the source of truth. A numbered Markdown task can explain a prerequisite to readers, and the scheduler reads the corresponding direct prerequisite IDs from the inventory's **depends** array. Use only direct prerequisites. Unknown IDs, duplicates, and cycles are invalid.
 
-- **In Communicator chat**, call **workflow_guide.task_setup_guide** for this guide and **workflow_guide.task_status** for existing tasks. Use **workflow_guide.create_tasks** once the user asks to save the plan. Submit a tasks array with a unique local **key** made of lowercase words such as **job-repository**, a one-line **title**, Markdown **instructions**, and an optional **depends_on** array. Dependencies can reference keys in the same batch or existing task IDs. The runner assigns numbers, creates the task files, and records their dependencies in the live inventory. Wait for the web UI's save confirmation before reporting task IDs as final.
-- **In a shell**, write the numbered files, then run **--status** with the same project or config to generate the inventory. The completion record and current statuses come from the existing workflow. Update only the new task entries' **depends** fields in **tasks.json** under the configured history directory and task-directory hash. Match the inventory by its **task_dir** field, relative to the orchestrator root. Run **--status --schedule dependencies** to validate the graph without starting agents.
+- **In Communicator chat**, pause the workflow before saving a plan. Call **workflow_guide.task_setup_guide** for this guide and **workflow_guide.task_status** for existing tasks. Use **workflow_guide.create_tasks** once the user asks to save the plan. Submit a tasks array with a unique local **key** made of lowercase words such as **job-repository**, a one-line **title**, Markdown **instructions**, and an optional **depends_on** array. Dependencies can reference keys in the same batch or existing task IDs. The runner assigns numbers, creates the task files, and records their dependencies in the live inventory. The tool stages the batch for publication after the chat turn succeeds. Wait for the web UI's save confirmation before reporting task IDs as final. If saving fails, report the error and resolve it before treating the tasks as created.
+- **In a shell**, write the numbered files, then run **--status** with the same project or config to generate the inventory. The completion record and current statuses come from the existing workflow. With the runner stopped, update only the new task entries' **depends** fields in **tasks.json** under the configured history directory and task-directory hash. Match the inventory by its **task_dir** field, relative to the orchestrator root. Run **--status --schedule dependencies** to validate the graph without starting agents.
 
 For example, if **002** needs **001**, update the existing entry for **002** as shown below and preserve its other fields.
 
@@ -53,4 +53,4 @@ For example, if **002** needs **001**, update the existing entry for **002** as 
 
 With fixed scheduling, order comes from the queue's sort keys. Select dependency scheduling to enforce prerequisites.
 
-Finish by reporting the task IDs, their direct dependencies, and any assumptions the user needs to review.
+Finish by reporting the confirmed task IDs, their direct dependencies, and any assumptions the user needs to review. In the GUI, use **Actions → Resume work** to start the queue when the user is ready.
