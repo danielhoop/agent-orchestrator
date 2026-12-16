@@ -20,12 +20,29 @@ class EntryPointTests(unittest.TestCase):
                 self.assertEqual(Path(config['task_dir']), project / '.agent_orch' / 'agent_orch_tasks')
                 self.assertEqual(config['schedule'], 'dependencies')
                 self.assertTrue((project / '.agent_orch' / 'agent_orch_tasks').is_dir())
+                ignore = project / '.agent_orch' / '.gitignore'
+                self.assertEqual(ignore.read_bytes(), b'.agent_orch_history/\n')
                 path = project / '.agent_orch' / 'agent_orch_config.json'
                 original = path.read_bytes()
                 self.assertTrue(json.loads(original)['portable_config'])
                 self.assertEqual(runner.main(['web', '--project', str(project), '--no-browser']), 0)
                 self.assertEqual(path.read_bytes(), original)
                 self.assertFalse((project / '.agent_orch' / 'agent_orch_tasks' / '_completed.md').exists())
+                custom = b'local-settings.json\r\n!.agent_orch_history/\r\n'
+                ignore.write_bytes(custom)
+                self.assertEqual(runner.main(['web', '--project', str(project), '--no-browser']), 0)
+                self.assertEqual(ignore.read_bytes(), custom)
+                ignore.unlink()
+                self.assertEqual(runner.main(['web', '--project', str(project), '--no-browser']), 0)
+                self.assertFalse(ignore.exists())
+
+    def test_history_ignore_creation_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ignore = root / '.gitignore'
+            ignore.write_bytes(b'local-settings.json\r\n!temporary.txt')
+            runner.create_history_gitignore(root)
+            self.assertEqual(ignore.read_bytes(), b'local-settings.json\r\n!temporary.txt')
 
     def test_custom_orchestrator_root_uses_prefixed_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -678,18 +695,32 @@ class WorkflowConsoleTests(unittest.TestCase):
                     runner.execute_task(args, config, task, root / 'history')
                 config['auto_decide'] = True
                 config['roles']['decision_maker'] = dict(config['roles']['coordinator'])
+                config['roles']['decision_maker']['extra_setting'] = 'changed'
+                config['max_worker_loops'] += 1
+                config['max_reviewer_loops'] += 1
+                config['completed_file'] = str(tasks / 'completed.md')
+                config['custom_setting'] = 'updated'
                 args.resume_task = '001'
                 runner.execute_task(args, config, task, root / 'history')
             self.assertEqual([role for role, _ in calls], ['worker', 'coordinator', 'decision_maker', 'coordinator', 'worker', 'working_reviewer', 'independent_reviewer'])
             self.assertIn('Choose quota mechanism', calls[2][1])
 
-    def test_decision_maker_non_intelligence_settings_are_checked_on_resume(self):
+    def test_project_directory_is_checked_on_resume(self):
         config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
         before = runner.execution_config_signature(config)
         config['roles']['decision_maker'] = dict(config['roles']['coordinator'])
         self.assertEqual(before, runner.execution_config_signature(config))
         config['roles']['decision_maker']['extra_setting'] = 'changed'
+        self.assertEqual(before, runner.execution_config_signature(config))
+        config['project_dir'] = 'another-project'
         self.assertNotEqual(before, runner.execution_config_signature(config))
+
+    def test_review_limits_can_change_during_a_task(self):
+        config = runner.configuration(runner.ROOT / 'agent_orch_config.json')
+        before = runner.execution_config_signature(config)
+        config['max_worker_loops'] += 1
+        config['max_reviewer_loops'] += 1
+        self.assertEqual(before, runner.execution_config_signature(config))
 
     def test_legacy_decision_checkpoint_reads_original_attempt(self):
         with tempfile.TemporaryDirectory() as directory:

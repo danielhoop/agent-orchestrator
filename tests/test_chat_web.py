@@ -30,6 +30,24 @@ class BrowserLaunchTests(unittest.TestCase):
 
 
 class ChatServiceTests(unittest.TestCase):
+    def test_agent_activity_updates_messages_and_live_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = web.ChatService(SimpleNamespace(), {'task_dir': str(root / 'tasks'),
+                'orch_history_dir': str(root / 'history'), 'project_dir': str(root)})
+            service._agent_activity('worker', 'call', 'started')
+            service._agent_activity('worker', 'call', 'activity', mode='thinking')
+            self.assertEqual(service.state()['active_agents'][0]['mode'], 'thinking')
+            service._agent_activity('worker', 'call', 'message', text='Done', actions=[], message_id='call:1')
+            revision = service.state()['message_revision']
+            actions = [{'kind': 'file_change', 'label': 'Editing a.py', 'detail': 'a.py'}]
+            service._agent_activity('worker', 'call', 'finished', actions=actions)
+            state = service.state(after=1, revision=revision)
+            self.assertEqual(state['active_agents'], [])
+            self.assertEqual(state['message_updates'][0]['message']['actions'], actions)
+            restored = web.ChatService(SimpleNamespace(), service.config)
+            self.assertEqual(restored.state()['messages'][0]['actions'], actions)
+
     def test_project_file_search_caches_index_for_one_minute(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -578,6 +596,21 @@ class ProjectSettingsTests(unittest.TestCase):
         effective = dict(self.raw, project_dir=str(root), task_dir=str(tasks), orch_history_dir=str(root / 'history'))
         self.service = web.ChatService(SimpleNamespace(codex='codex', config_path=self.path), effective)
 
+    def test_refresh_choices_uses_project_backend_and_keeps_catalog_on_failure(self):
+        choices = [{'model': 'test-model', 'efforts': ['low', 'high'], 'default_effort': 'low'}]
+        with (patch.object(runner, 'executable_command', return_value=['codex']),
+              patch.object(web, 'list_codex_models', return_value=choices) as discover):
+            with self.assertRaisesRegex(ValueError, 'supported backend'):
+                self.service.refresh_agent_intelligence_choices('other')
+            result = self.service.refresh_agent_intelligence_choices('codex')
+            discover.assert_called_once_with(['codex'], self.service.config['project_dir'])
+            self.assertEqual(result['choices'], choices)
+        with (patch.object(runner, 'executable_command', return_value=['codex']),
+              patch.object(web, 'list_codex_models', side_effect=ValueError('offline')),
+              self.assertRaisesRegex(ValueError, 'offline')):
+            self.service.refresh_agent_intelligence_choices('codex')
+        self.assertEqual(self.service.agent_intelligence()['choices'], choices)
+
     def test_validates_unique_pairs_then_saves_roles_and_updates_live_config(self):
         version = self.service.agent_intelligence()['version']
         pair = {'model': 'test-model', 'reasoning_effort': 'high'}
@@ -585,13 +618,60 @@ class ProjectSettingsTests(unittest.TestCase):
         with (patch.object(runner, 'executable_command', return_value=['codex']),
               patch.object(runner, 'check_agent_intelligence') as probe):
             updated = self.service.save_agent_intelligence({'worker': pair, 'communicator': pair}, version)
-        probe.assert_called_once_with(['codex'], 'test-model', 'high')
         disk = json.loads(self.path.read_bytes())
+        expected = {(runner.role_settings(disk, role)['model'], runner.role_settings(disk, role)['reasoning_effort'])
+                    for role in runner.AGENT_ROLES}
+        self.assertEqual({tuple(call.args[1:]) for call in probe.call_args_list}, expected)
+        self.assertEqual(probe.call_count, len(expected))
         self.assertEqual(disk['task_dir'], 'tasks')
         self.assertEqual(disk['roles']['worker'], pair)
         self.assertEqual(runner.role_settings(self.service.config, 'communicator'), pair)
         self.assertFalse(updated['communicator_inherits'])
         self.assertEqual(runner.execution_config_signature(self.raw), runner.execution_config_signature(disk))
+
+    def test_validations_are_reused_for_the_process_and_failures_are_retried(self):
+        def check(command, model, effort):
+            if model == 'unavailable':
+                raise ValueError('Model unavailable')
+
+        with (patch.object(runner, 'executable_command', return_value=['codex']),
+              patch.object(runner, 'check_agent_intelligence', side_effect=check) as probe):
+            version = self.service.agent_intelligence()['version']
+            self.service.save_agent_intelligence({'worker': {'model': 'new-model', 'reasoning_effort': 'high'}}, version)
+            first_count = probe.call_count
+            self.assertGreater(first_count, 1)
+            version = self.service.agent_intelligence()['version']
+            self.service.save_agent_intelligence({'worker': {'model': 'new-model', 'reasoning_effort': 'high'}}, version)
+            self.assertEqual(probe.call_count, first_count)
+            bad = {'worker': {'model': 'unavailable', 'reasoning_effort': 'high'}}
+            for _ in range(2):
+                with self.assertRaises(web.AgentIntelligenceValidationError):
+                    self.service.save_agent_intelligence(bad, version)
+            self.assertEqual(probe.call_count, first_count + 2)
+            self.service.save_agent_intelligence({'worker': {'model': 'newer-model', 'reasoning_effort': 'high'}}, version)
+            self.assertEqual(probe.call_count, first_count + 3)
+            restarted = web.ChatService(self.service.args, self.service.config)
+            restarted.save_agent_intelligence({}, restarted.agent_intelligence()['version'])
+            self.assertGreater(probe.call_count, first_count + 3)
+
+    def test_speed_is_saved_validated_and_cached_per_role(self):
+        settings = self.service.agent_intelligence()
+        worker = dict(settings['roles']['worker'], speed='fast')
+        self.assertEqual(settings['roles']['worker']['speed'], 'normal')
+        with (patch.object(runner, 'executable_command', return_value=['codex']),
+              patch.object(runner, 'check_agent_intelligence') as probe):
+            saved = self.service.save_agent_intelligence({'worker': worker}, settings['version'])
+            self.assertEqual(saved['roles']['worker']['speed'], 'fast')
+            self.assertEqual(saved['roles']['coordinator']['speed'], 'normal')
+            self.assertIn(unittest.mock.call(['codex'], worker['model'], worker['reasoning_effort'], speed='fast'),
+                          probe.call_args_list)
+            count = probe.call_count
+            self.service.save_agent_intelligence({'worker': worker}, saved['version'])
+            self.assertEqual(probe.call_count, count)
+        with self.assertRaisesRegex(ValueError, 'speed must be normal or fast'):
+            self.service.save_agent_intelligence({'worker': dict(worker, speed='turbo')}, saved['version'])
+        self.assertIn('service_tier="fast"', runner.codex_speed_args('fast'))
+        self.assertIn('service_tier="default"', runner.codex_speed_args('normal'))
 
     def test_failed_validation_leaves_all_roles_unchanged(self):
         original = self.path.read_bytes()
@@ -599,7 +679,7 @@ class ProjectSettingsTests(unittest.TestCase):
                    'independent_reviewer': {'model': 'unsupported', 'reasoning_effort': 'high'},
                    'coordinator': {'model': 'valid', 'reasoning_effort': 'high'}}
         def check(command, model, effort):
-            if model != 'valid':
+            if model in ('missing', 'unsupported'):
                 raise ValueError('Model unavailable')
         with (patch.object(runner, 'executable_command', return_value=['codex']),
               patch.object(runner, 'check_agent_intelligence', side_effect=check),

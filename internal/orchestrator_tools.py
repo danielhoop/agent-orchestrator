@@ -23,8 +23,8 @@ TOOLS = [
     {'name': 'set_dependencies', 'description': 'Replace an unfinished task’s direct prerequisite IDs. Use an empty list to clear them. Fix dependencies before deciding whether to continue or switch tasks.',
      'inputSchema': schema({'task': TEXT, 'depends': {'type': 'array', 'items': TEXT}, 'reason': TEXT},
                            ['task', 'depends', 'reason'])},
-    {'name': 'decide', 'description': 'Record exactly one coordinator decision for this checkpoint.',
-     'inputSchema': schema({'action': {'type': 'string', 'enum': ['CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP', 'RESUME']}, 'task': {'type': 'string'}, 'reason': TEXT}, ['action', 'reason'])},
+    {'name': 'decide', 'description': 'Record exactly one coordinator decision for this checkpoint. For a role full-access request, choose UPGRADE_APPROVED or UPGRADE_DECLINED.',
+     'inputSchema': schema({'action': {'type': 'string', 'enum': ['CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP', 'RESUME', 'UPGRADE_APPROVED', 'UPGRADE_DECLINED']}, 'task': {'type': 'string'}, 'reason': TEXT}, ['action', 'reason'])},
 ]
 
 
@@ -86,6 +86,8 @@ def handle(context, name, arguments):
         raise ValueError('Unexpected or missing arguments')
     if any(not isinstance(value, str) or not value.strip() for key, value in arguments.items() if key != 'depends'):
         raise ValueError('Arguments must be nonempty strings')
+    if context.get('upgrade_request') and name != 'decide':
+        raise ValueError('A full-access request only permits a coordinator decision')
     if name == 'set_dependencies':
         identifier = task_id(arguments['task'])
         task = next((entry for entry in entries if task_id(entry['id']) == identifier), None)
@@ -103,8 +105,16 @@ def handle(context, name, arguments):
         return result
     if name == 'decide':
         action = arguments['action']
-        if action not in ('CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP', 'RESUME'):
+        upgrade_request = bool(context.get('upgrade_request'))
+        if action not in ('CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP', 'RESUME', 'UPGRADE_APPROVED', 'UPGRADE_DECLINED'):
             raise ValueError('Invalid action')
+        if upgrade_request and action not in ('UPGRADE_APPROVED', 'UPGRADE_DECLINED'):
+            raise ValueError('A role full-access request requires UPGRADE_APPROVED or UPGRADE_DECLINED')
+        if (upgrade_request and action == 'UPGRADE_APPROVED'
+                and not context.get('allow_temporary_elevation', False)):
+            raise ValueError('Temporary full-access escalation is disabled in project configuration')
+        if not upgrade_request and action in ('UPGRADE_APPROVED', 'UPGRADE_DECLINED'):
+            raise ValueError('There is no pending full-access request')
         if action == 'RESUME':
             target = task_id(arguments.get('task', ''))
             if not any(task_id(entry['id']) == target and entry['status'] != 'finished' for entry in entries):

@@ -257,6 +257,119 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertEqual(calls, [('001-work', 'worker'), ('001-work', 'working_reviewer'), ('001-work', 'independent_reviewer')])
             self.assertEqual([entry['status'] for entry in runner.inventory(tasks, root / 'history')[1]], ['finished', 'not_started'])
 
+    def test_upgrade_downgrade_worker_fix_does_not_consume_review_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '001-work.md'
+            task.write_text('Task', encoding='utf-8')
+            history_root = root / 'history'
+            config = {'project_dir': str(root), 'task_dir': str(tasks), 'orch_history_dir': str(history_root),
+                      'workflow_mode': 'implement_only', 'allow_temporary_elevation': True,
+                      'auto_commit': False, 'tasks_per_session': 5, 'initial_rework_by': 'worker',
+                      'max_worker_loops': 1, 'max_worker_handoffs': 1, 'max_reviewer_loops': 1,
+                      'roles': {role: {'model': 'test', 'reasoning_effort': 'medium'}
+                                for role in (*runner.ROLES, 'coordinator')}}
+            base = history_root / runner.directory_hash(tasks, history_root)
+            history = base / task.stem
+            runner.save(history / 'state.json', {
+                'phase': 'coordinator', 'checkpoint_status': 'UPGRADE', 'checkpoint_origin': 'worker_fix',
+                'checkpoint_detail': 'Retry the smoke test', 'worker_loops': 1, 'worker_continuations': 1,
+                'worker_handoffs': 1, 'reviewer_loops': 0, 'feedback': '', 'in_progress': False,
+                'implementation_complete': True, 'config': config,
+            })
+            control = runner.ConsoleControl(base / 'console.json')
+            control.auto_commit = False
+            args = SimpleNamespace(codex='codex', resume_task='001', requested_role=None,
+                                   _console_control=control, schedule=None, allow_partial_dependencies=False)
+            responses = iter([('UPGRADE_APPROVED', 'The operation is suitably narrow.'),
+                              ('DOWNGRADE', 'Smoke test rerun completed.'),
+                              ('PASS', 'Implementation and smoke test are complete.')])
+            calls = []
+
+            def invoke(command, role, prompt, call_config, registry, registry_path, call_history, phase, *args, **kwargs):
+                calls.append((role, phase, call_config.get('codex_yolo', False)))
+                return next(responses)
+
+            with patch.object(runner, 'executable_command', return_value=[]), \
+                    patch.object(runner, 'invoke', side_effect=invoke), patch('builtins.print'):
+                runner.execute_task(args, config, task, history_root)
+
+            final_state = json.loads((history / 'state.json').read_text(encoding='utf-8'))
+            self.assertEqual(calls, [('coordinator', 'coordinator', False),
+                                     ('worker', 'worker_fix', True), ('worker', 'worker_fix', False)])
+            self.assertEqual(final_state['phase'], 'deferred')
+            self.assertEqual(final_state['worker_loops'], 1)
+            self.assertEqual(final_state['worker_continuations'], 1)
+            self.assertEqual(final_state['worker_handoffs'], 1)
+
+    def test_disabled_elevation_auto_declines_and_pauses_at_requesting_phase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = root / 'tasks'
+            tasks.mkdir()
+            task = tasks / '001-work.md'
+            task.write_text('Task', encoding='utf-8')
+            history_root = root / 'history'
+            config = {'project_dir': str(root), 'task_dir': str(tasks), 'orch_history_dir': str(history_root),
+                      'workflow_mode': 'implement_only', 'allow_temporary_elevation': False,
+                      'auto_commit': False, 'tasks_per_session': 5, 'initial_rework_by': 'worker',
+                      'max_worker_loops': 1, 'max_worker_handoffs': 1, 'max_reviewer_loops': 1,
+                      'roles': {role: {'model': 'test', 'reasoning_effort': 'medium'}
+                                for role in (*runner.ROLES, 'coordinator')}}
+            base = history_root / runner.directory_hash(tasks, history_root)
+            history = base / task.stem
+            runner.save(history / 'state.json', {
+                'phase': 'worker_fix', 'worker_loops': 1, 'worker_continuations': 1, 'worker_handoffs': 1,
+                'reviewer_loops': 0, 'feedback': '', 'in_progress': False,
+                'implementation_complete': True, 'config': config,
+            })
+            control = runner.ConsoleControl(base / 'console.json')
+            control.auto_commit = False
+            args = SimpleNamespace(codex='codex', resume_task='001', requested_role=None,
+                                   _console_control=control, schedule=None, allow_partial_dependencies=False)
+            calls = []
+
+            def invoke(command, role, prompt, call_config, registry, registry_path, call_history, phase, *args, **kwargs):
+                calls.append((role, phase, call_config.get('codex_yolo', False)))
+                return 'UPGRADE', 'Retry the blocked smoke test.'
+
+            with patch.object(runner, 'executable_command', return_value=[]), \
+                    patch.object(runner, 'invoke', side_effect=invoke), patch.object(runner, 'emit_workflow_event') as event, \
+                    patch('builtins.print'):
+                runner.execute_task(args, config, task, history_root)
+
+            final_state = json.loads((history / 'state.json').read_text(encoding='utf-8'))
+            self.assertEqual(calls, [('worker', 'worker_fix', False)])
+            self.assertEqual(final_state['phase'], 'stopped')
+            self.assertEqual(final_state['stopped_phase'], 'worker_fix')
+            self.assertEqual(final_state['stop_reason'], 'elevation_disabled')
+            self.assertEqual(final_state['worker_loops'], 1)
+            self.assertEqual(final_state['worker_continuations'], 1)
+            self.assertIn('Config → Execution', final_state['feedback'])
+            self.assertIn('`/resume`', final_state['feedback'])
+            event.assert_any_call('system', runner.ELEVATION_DISABLED_MESSAGE)
+
+            control.queue_message('worker', 'Try the smoke test through the local adapter path.', '001')
+            resume_calls = []
+
+            def resume_invoke(command, role, prompt, call_config, registry, registry_path, call_history, phase, *args, **kwargs):
+                resume_calls.append((role, phase, call_config.get('codex_yolo', False), prompt))
+                return 'PASS', 'The alternate smoke-test path passed.'
+
+            with patch.object(runner, 'executable_command', return_value=[]), \
+                    patch.object(runner, 'invoke', side_effect=resume_invoke), patch('builtins.print'):
+                runner.execute_task(args, config, task, history_root)
+
+            resumed_state = json.loads((history / 'state.json').read_text(encoding='utf-8'))
+            self.assertEqual(len(resume_calls), 1)
+            self.assertEqual(resume_calls[0][:3], ('worker', 'worker_fix', False))
+            self.assertIn('Try the smoke test through the local adapter path.', resume_calls[0][3])
+            self.assertEqual(resumed_state['phase'], 'deferred')
+            self.assertEqual(resumed_state['worker_loops'], 1)
+            self.assertEqual(resumed_state['worker_continuations'], 1)
+
     def test_error_during_completion_releases_console_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -19,6 +19,7 @@ import uuid
 from copy import copy
 from contextlib import contextmanager, nullcontext
 from graphlib import CycleError, TopologicalSorter
+from internal.agent_activity import CodexActivity
 
 ROOT = Path(__file__).resolve().parent
 _workflow_events = threading.local()
@@ -50,6 +51,7 @@ class ConsoleControl:
         self.chat_isolated = None
         self.chat = None
         self.event_sink = None
+        self.activity_sink = None
         self.auto_commit = None
         self.auto_commit_clean_task = None
         self.coordinator_cancel = None
@@ -479,6 +481,7 @@ def executable_command(executable):
 ROLES = ('worker', 'working_reviewer', 'independent_reviewer')
 AGENT_ROLES = (*ROLES, 'coordinator', 'decision_maker', 'communicator')
 AGENT_INTELLIGENCE_KEYS = ('model', 'reasoning_effort')
+AGENT_SPEEDS = ('normal', 'fast')
 WORKFLOW_MODES = {
     'rigorous': 'Rigorous',
     'review_only': 'Implement and review',
@@ -523,8 +526,13 @@ DEFAULT_AGENT_PROMPTS = {
         for role in AGENT_ROLES
     },
 }
-STATUSES = {'PASS', 'CHANGES_REQUIRED', 'BLOCKED', 'DECISION_REQUIRED'}
-COORDINATOR_STATUSES = {'CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP'}
+STATUSES = {'PASS', 'CHANGES_REQUIRED', 'BLOCKED', 'DECISION_REQUIRED', 'UPGRADE', 'DOWNGRADE'}
+COORDINATOR_STATUSES = {'CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP', 'UPGRADE_APPROVED', 'UPGRADE_DECLINED'}
+ELEVATION_DISABLED_MESSAGE = (
+    'UPGRADE request declined: temporary full-access escalation is disabled. '
+    'To enable it, open Config → Execution and turn on “Allow temporary full-access escalation”, '
+    'then execute `/resume`'
+)
 
 
 class CallFailed(RuntimeError):
@@ -780,17 +788,9 @@ def role_settings(config, role):
 
 
 def execution_config_signature(config):
-    runtime_settings = {'schedule', 'review_python', 'tool_commands', 'tool_commands_by_platform',
-                        'portable_config', 'independent_reviewer_sandbox', 'agent_prompts_file', 'workflow_mode',
-                        'independent_reviewer_enabled', 'initial_rework_by', 'max_worker_handoffs', 'auto_commit', 'auto_decide',
-                        'task_group_sessions', 'task_group_sessions_enabled', 'tasks_per_session',
-                        'codex_skip_git_repo_check'}
-    result = {key: value for key, value in config.items() if key not in runtime_settings}
-    result['roles'] = {role: {key: value for key, value in entry.items() if key not in AGENT_INTELLIGENCE_KEYS}
-                       for role, entry in config.get('roles', {}).items()
-                       if role != 'communicator' and (role != 'decision_maker' or
-                          any(key not in AGENT_INTELLIGENCE_KEYS for key in entry))}
-    return result
+    # A task must not accidentally resume against a different project. Other
+    # settings can change; task and history paths select the saved state itself.
+    return {'project_dir': config.get('project_dir')}
 
 
 def configuration(path):
@@ -813,6 +813,8 @@ def validate_configuration(data):
         raise ValueError('auto_decide must be true or false')
     if type(data.get('codex_skip_git_repo_check', False)) is not bool:
         raise ValueError('codex_skip_git_repo_check must be true or false')
+    if type(data.get('allow_temporary_elevation', False)) is not bool:
+        raise ValueError('allow_temporary_elevation must be true or false')
     if type(task_group_sessions_enabled(data)) is not bool:
         raise ValueError('task_group_sessions_enabled must be true or false')
     for key in ('project_dir', 'task_dir', 'orch_history_dir', 'completed_file', 'review_python', 'agent_prompts_file'):
@@ -839,6 +841,8 @@ def validate_configuration(data):
         for key in AGENT_INTELLIGENCE_KEYS:
             if not isinstance(settings.get(key), str) or not settings[key].strip():
                 raise ValueError(f'{role}.{key} must be a nonempty string')
+        if settings.get('speed', 'normal') not in AGENT_SPEEDS:
+            raise ValueError(f'{role}.speed must be normal or fast')
     if data.get('initial_rework_by') not in ('worker', 'working_reviewer'):
         raise ValueError('initial_rework_by must be worker or working_reviewer')
     for key in ('max_worker_loops', 'max_reviewer_loops', 'tasks_per_session'):
@@ -880,6 +884,15 @@ def host_platform():
     return 'linux'
 
 
+def create_history_gitignore(orchestrator_root):
+    path = orchestrator_root / '.gitignore'
+    try:
+        with path.open('xb') as stream:
+            stream.write(b'.agent_orch_history/\n')
+    except FileExistsError:
+        pass
+
+
 def resolve_config(args):
     selected_project = getattr(args, 'project_dir', None)
     project_hint = Path(selected_project or Path.cwd()).expanduser().resolve()
@@ -896,7 +909,13 @@ def resolve_config(args):
     if web_startup and not args.config and not config_path.exists():
         if not project_hint.is_dir():
             raise ValueError(f'Project directory does not exist: {project_hint}')
-        orchestrator_root.mkdir(parents=True, exist_ok=True)
+        try:
+            orchestrator_root.mkdir(parents=True)
+        except FileExistsError:
+            pass
+        else:
+            if orchestrator_root == project_hint / '.agent_orch':
+                create_history_gitignore(orchestrator_root)
         defaults = configuration(ROOT / 'agent_orch_config.json')
         defaults.update(portable_config=True, schedule='dependencies')
         try:
@@ -1066,6 +1085,12 @@ def scheduling_mode(args, config):
 
 def parse_response(message, statuses=STATUSES):
     lines = message.splitlines()
+    if (lines and 'UPGRADE' in statuses and lines[0].startswith('UPGRADE ')
+            and (lines[0][len('UPGRADE '):].strip() or '\n'.join(lines[1:]).strip())):
+        return 'UPGRADE', (lines[0][len('UPGRADE '):] + '\n' + '\n'.join(lines[1:])).strip()
+    if (lines and 'DOWNGRADE' in statuses and lines[0].startswith('DOWNGRADE ')
+            and (lines[0][len('DOWNGRADE '):].strip() or '\n'.join(lines[1:]).strip())):
+        return 'DOWNGRADE', (lines[0][len('DOWNGRADE '):] + '\n' + '\n'.join(lines[1:])).strip()
     if lines and statuses is COORDINATOR_STATUSES and re.fullmatch(r'RESUME [a-zA-Z]*[0-9]+', lines[0]) and '\n'.join(lines[1:]).strip():
         return lines[0], '\n'.join(lines[1:]).strip()
     if not lines or lines[0] not in statuses or not '\n'.join(lines[1:]).strip():
@@ -1073,13 +1098,22 @@ def parse_response(message, statuses=STATUSES):
     return lines[0], '\n'.join(lines[1:]).strip()
 
 
-def check_agent_intelligence(command, model, effort):
+def codex_speed_args(speed):
+    if speed not in AGENT_SPEEDS:
+        raise ValueError('Codex speed must be normal or fast.')
+    tier = 'fast' if speed == 'fast' else 'default'
+    enabled = 'true' if speed == 'fast' else 'false'
+    return ['-c', 'service_tier=' + json.dumps(tier), '-c', 'features.fast_mode=' + enabled]
+
+
+def check_agent_intelligence(command, model, effort, speed='normal'):
     token = 'ORCHESTRATOR_OK'
     with tempfile.TemporaryDirectory(prefix='orchestrator-intelligence-') as directory:
         answer = Path(directory) / 'answer.txt'
         argv = [*command, 'exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only',
                 '--color', 'never', '--disable', 'hooks', '--disable', 'shell_tool',
                 f'--model={model}', '-c', 'model_reasoning_effort=' + json.dumps(effort),
+                *codex_speed_args(speed),
                 '-c', 'approval_policy="never"', '-c', 'project_doc_max_bytes=0',
                 '--output-last-message', str(answer), '-']
         try:
@@ -1157,6 +1191,13 @@ def interrupt_chat_process(process):
 
 
 def call(command, role, prompt, settings, registry, registry_path, history, phase, kind='work', on_message=None):
+    activity_sink = settings.get('activity_sink') or getattr(_workflow_events, 'activity_sink', None)
+    activity = CodexActivity()
+    activity_id = uuid.uuid4().hex
+    def notify_activity(event, **data):
+        if activity_sink:
+            activity_sink(role, activity_id, event, **data)
+
     prompt = append_tool_commands(prompt, settings)
     prompt = append_communicator_bridge(prompt, role, settings)
     history.mkdir(parents=True, exist_ok=True)
@@ -1170,7 +1211,12 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
     attempt_path = history / f'{prefix}-attempt.json'
     attempt = {'phase': phase, 'role': role, 'prompt': prompt, 'session_id': session['id'] if session else None, 'status': 'started', 'kind': kind}
     save(attempt_path, attempt)
-    args = command + ['exec']
+    workdir = Path(settings.get('project_dir', ROOT)).expanduser().resolve()
+    args = command + ['exec', '--cd', str(workdir)]
+    if settings.get('codex_yolo'):
+        if not settings.get('allow_temporary_elevation', False):
+            raise RuntimeError('Codex full-access elevation is disabled in project configuration.')
+        args.append('--yolo')
     if settings.get('codex_trust_once'):
         args.append('--trust')
     skip_git_repo_check = settings.get('codex_skip_git_repo_check', False)
@@ -1183,22 +1229,25 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
     if skip_git_repo_check:
         args.append('--skip-git-repo-check')
     sandbox = {
+        'worker': 'workspace-write',
+        'working_reviewer': 'workspace-write',
         'independent_reviewer': settings.get('independent_reviewer_sandbox', 'workspace-write'),
         'coordinator': 'workspace-write',
         'communicator': 'workspace-write',
     }.get(role)
     if session:
         args += ['resume', session['id']]
-        if sandbox:
+        if sandbox and not settings.get('codex_yolo'):
             args += ['-c', 'sandbox_mode=' + json.dumps(sandbox)]
-    else:
+    elif not settings.get('codex_yolo'):
         args += ['--sandbox', sandbox or 'workspace-write']
     if role in ('coordinator', 'communicator', 'decision_maker'):
         root_keys = ('task_dir', 'orch_history_dir') if role in ('coordinator', 'decision_maker') else ('task_dir', 'orchestrator_root')
         roots = [str(Path(settings[key]).expanduser().resolve()) for key in root_keys if settings.get(key)]
         if roots:
             args += ['-c', 'sandbox_workspace_write.writable_roots=' + json.dumps(roots)]
-    args += ['--json', '--model', settings['model'], '-c', 'model_reasoning_effort=' + json.dumps(settings['reasoning_effort']),
+    args += [*codex_speed_args(settings.get('speed', 'normal')),
+             '--json', '--model', settings['model'], '-c', 'model_reasoning_effort=' + json.dumps(settings['reasoning_effort']),
              '-c', 'project_doc_max_bytes=0', '--output-last-message', str(output), '-']
     if role == 'coordinator' and settings.get('tool_context'):
         args[-1:-1] = ['-c', 'mcp_servers.task_orchestrator.command=' + json.dumps(Path(sys.executable).as_posix()),
@@ -1231,7 +1280,11 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
             label = role.replace('_', ' ').title()
             print(f'\n{label}\n{"-" * len(label)}', flush=True)
         else:
-            print(f'\n[{role.replace("_", " ").title()}] Starting agent call\n--------------------------------------', flush=True)
+            role_state = settings.get('console_role_state')
+            if role_state is None or role_state.get('last_announced_role') != role:
+                print(f'\n[{role.replace("_", " ").title()}] Starting agent call\n--------------------------------------', flush=True)
+                if role_state is not None:
+                    role_state['last_announced_role'] = role
         popen_options = {'start_new_session': True} if settings.get('chat_cancel_event') is not None and os.name != 'nt' else {}
         process = subprocess.Popen(args, cwd=settings.get('project_dir', ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log,
                                    text=True, encoding='utf-8', errors='replace', bufsize=1, **popen_options)
@@ -1251,6 +1304,7 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
         error_log.close()
         raise
     try:
+        notify_activity('started')
         with process.stdin as stdin:
             stdin.write(prompt)
         with process.stdout as stdout, events.open('w', encoding='utf-8') as log:
@@ -1275,12 +1329,20 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
                         with coordinator_control.lock:
                             coordinator_control.coordinator_session_ready = True
                 item = event.get('item', {})
+                activity_state = activity.observe(event) if activity_sink else None
+                if activity_state:
+                    notify_activity('activity', **activity_state)
                 if event.get('type') == 'item.completed' and item.get('type') == 'agent_message':
                     message_text = item.get('text', '')
                     print(message_text, flush=True)
-                    emit_workflow_event(role, message_text)
-                    if on_message and message_text:
-                        on_message(message_text)
+                    if activity_sink:
+                        actions = activity.message_actions()
+                        notify_activity('message', text=message_text, actions=actions,
+                                        message_id=f'{activity_id}:{activity.message_count}', chat=phase == 'chat')
+                    else:
+                        emit_workflow_event(role, message_text)
+                        if on_message and message_text:
+                            on_message(message_text)
         code = process.wait()
         if settings.get('chat_cancel_event') is not None and settings['chat_cancel_event'].is_set():
             attempt.update(status='interrupted', exit_code=code)
@@ -1301,6 +1363,7 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
             raise CallInterrupted(f'{role.replace("_", " ").title()} response stopped; resume to continue.' if coordinator_control else 'Chat response stopped.') from exc
         raise
     finally:
+        notify_activity('finished', actions=activity.final_actions())
         if process.poll() is None:
             process.terminate()
             process.wait()
@@ -1345,12 +1408,15 @@ def missing_session_rollout(history, role, phase, session_id):
 
 def invoke(command, role, prompt, config, registry, registry_path, history, phase, previous=None, retry_used=False, decision_suffix='', project_config_path=None):
     settings = dict(role_settings(config, role))
+    settings['console_role_state'] = config.setdefault('_console_role_state', {})
     settings['project_dir'] = config.get('project_dir', str(ROOT))
     settings['task_dir'] = config.get('task_dir')
     settings['orch_history_dir'] = config.get('orch_history_dir')
     settings['independent_reviewer_sandbox'] = reviewer_sandbox(config)
     settings['tool_commands'] = config.get('tool_commands', {})
     settings['codex_skip_git_repo_check'] = config.get('codex_skip_git_repo_check', False)
+    settings['codex_yolo'] = config.get('codex_yolo', False)
+    settings['allow_temporary_elevation'] = config.get('allow_temporary_elevation', False)
     settings['project_config_path'] = project_config_path
     prompt = append_review_python(prompt, config, role)
     decision_path = None
@@ -1361,9 +1427,17 @@ def invoke(command, role, prompt, config, registry, registry_path, history, phas
             decision = json.loads(decision_path.read_text(encoding='utf-8'))
             return decision['action'], decision['reason']
         context_path = history / 'tool-context.json'
-        save(context_path, {'config': config, 'history': str(history), 'decision_path': str(decision_path)})
+        save(context_path, {'config': config, 'history': str(history), 'decision_path': str(decision_path),
+                            'upgrade_request': state.get('checkpoint_status') == 'UPGRADE',
+                            'allow_temporary_elevation': config.get('allow_temporary_elevation', False)})
         settings['tool_context'] = context_path.as_posix()
         prompt += COORDINATOR_TOOL_INSTRUCTIONS
+        if state.get('checkpoint_status') == 'UPGRADE':
+            prompt += ('\nThis is a temporary full-access request. Read the exact request below. Use decide with '
+                       'UPGRADE_APPROVED only if the specified operation genuinely requires full access and is '
+                       'suitably narrow. Otherwise use UPGRADE_DECLINED; its reason must explain why and give '
+                       'a concrete alternative approach for the requesting role to try. Do not choose another action.\n'
+                       'Request from the workflow role:\n' + state.get('checkpoint_detail', ''))
     try:
         result = previous if previous is not None else call(command, role, prompt, settings, registry, registry_path, history, phase)
     except CallFailed as exc:
@@ -1504,7 +1578,7 @@ def workflow_prompt(config, args, task, history, state, phase, mode, final_revie
                  if phase == 'make_decision' else
                  'If blocked by permissions or required verification, report BLOCKED. '
                  'If a decision is needed, including additional task proposals, report DECISION_REQUIRED with details. '
-                 'Start your final response with exactly PASS, CHANGES_REQUIRED, BLOCKED or DECISION_REQUIRED on its own line, '
+                 'Start your final response with exactly one supported status on its own line, '
                  'followed by a nonempty explanation with findings and verification.\n'))
     if (phase == 'working_review' and mode != 'tests_only' and config['initial_rework_by'] == 'working_reviewer'
             and not (mode == 'review_only' and state.get('tests_complete'))):
@@ -1524,6 +1598,23 @@ def workflow_prompt(config, args, task, history, state, phase, mode, final_revie
                        'or CONTINUE_REVIEWER after recording the plan; the runner will execute unmet prerequisites '
                        'and return to the original role. Do not stop to ask the user to make this decision.\n'
                        'Decision maker result:\n' + state['automatic_decision'])
+    if role in ('worker', 'working_reviewer', 'independent_reviewer') and state.get('yolo_active'):
+        prompt += ('\nYour full-access request was approved for this invocation only. Perform only the specific '
+                   'operation described in the coordinator approval, then stop using elevated access. Start your '
+                   'final response with DOWNGRADE followed by what you completed. Do not continue other task work '
+                   'in this invocation.\nApproved request:\n' + state.get('approved_upgrade_request', '') +
+                   '\nCoordinator approval:\n' + state.get('upgrade_approval_reason', ''))
+    elif role in ('worker', 'working_reviewer', 'independent_reviewer') and state.get('upgrade_declined'):
+        prompt += ('\nThe coordinator declined full access. Follow the UPGRADE_DECLINED explanation below and '
+                   'try its alternative approach. Stay within normal permissions. If you cannot make progress, '
+                   'report BLOCKED and explain what remains blocked.')
+    elif role in ('worker', 'working_reviewer', 'independent_reviewer'):
+        prompt += ('\nWorker, working reviewer, and independent reviewer may request temporary full access with '
+                   'UPGRADE when a specific command fails because it requires it. As the current role, do not retry '
+                   'that command with elevated '
+                   'permissions yourself. Report UPGRADE followed by the exact operation, command, failure, and '
+                   'why full access is needed. Wait for the coordinator decision. Use UPGRADE only for '
+                   'implementation, review, or verification work.')
     if mode in ('implement_only', 'review_only'):
         prompt += ('\\nWorkflow mode: ' + WORKFLOW_MODES[mode] + '. Do not run tests, install test dependencies, '
                    'or perform runtime verification in this call, even when the task normally requires it. '
@@ -1630,24 +1721,22 @@ def execute_task(args, config, task, history_root):
         if state.get('in_progress'):
             mode = state.get('active_workflow_mode', 'rigorous')
         if state['phase'] == 'stopped' and args.resume_task:
+            stop_reason = state.pop('stop_reason', None)
             state['phase'] = state.get('stopped_phase', 'working_review')
-            state['worker_loops'] = 0
-            state['worker_handoffs'] = 0
-            state.pop('worker_continuations', None)
-            state.pop('handoff_fallback_used', None)
-            state['reviewer_loops'] = 0
+            if stop_reason != 'elevation_disabled':
+                state['worker_loops'] = 0
+                state['worker_handoffs'] = 0
+                state.pop('worker_continuations', None)
+                state.pop('handoff_fallback_used', None)
+                state['reviewer_loops'] = 0
             save(state_path, state)
         if state['phase'] in ('done', 'stopped'):
             raise RuntimeError(f"Task is {state['phase']}; inspect {state_path} before starting another run")
         if state.get('in_progress') and not args.resume_task:
             raise RuntimeError(f'An invocation was interrupted. Use resume for {task.name}.')
         saved_config = resolve_saved_config(dict(state['config']), config)
-        saved_config['roles'] = dict(saved_config.get('roles', {}))
-        saved_config['roles'].setdefault('coordinator', config['roles']['coordinator'])
-        if 'completed_file' not in saved_config and 'completed_file' in config:
-            saved_config['completed_file'] = config['completed_file']
         if execution_config_signature(saved_config) != execution_config_signature(config):
-            raise RuntimeError('Configuration changed during this task; restore it before resuming')
+            raise RuntimeError('Project directory changed during this task; restore it before resuming')
         if initial_auto_commit and not state.get('auto_commit_safe', state['config'].get('auto_commit', False)):
             if not task_started_with_clean_tree(project):
                 raise RuntimeError('Cannot auto-commit this task: no clean working-tree checkpoint is recorded. Commit unrelated changes and resume from a clean working tree, or continue with automatic commits disabled.')
@@ -1703,7 +1792,8 @@ def execute_task(args, config, task, history_root):
     if requested_role:
         saved_role = WORKFLOW_PHASES.get(state['phase'])
         if state.get('in_progress') and saved_role != requested_role:
-            raise RuntimeError(f'Interrupted {saved_role} call must be recovered before switching roles')
+            raise RuntimeError(f'Interrupted {saved_role} call must be recovered before switching roles. '
+                               f'Execute `/resume {saved_role}`')
         if not state.get('in_progress') and saved_role != requested_role:
             old_phase = state['phase']
             state['phase'] = {'worker': 'worker_fix' if state.get('feedback') else 'implement',
@@ -1779,7 +1869,11 @@ def execute_task(args, config, task, history_root):
                 control.persist()
         save(state_path, state)
         if 'agent_result' not in state and not state.get('delivery'):
-            status, detail = invoke(command, role, prompt, config, active_registry, active_registry_path, history, phase,
+            invocation_config = dict(config)
+            invocation_config['codex_yolo'] = (role in ('worker', 'working_reviewer', 'independent_reviewer') and
+                                                state.get('yolo_active', False) and
+                                                config.get('allow_temporary_elevation', False))
+            status, detail = invoke(command, role, prompt, invocation_config, active_registry, active_registry_path, history, phase,
                                     previous, retry_used, project_config_path=getattr(args, 'config_path', None))
             state['agent_result'] = [status, detail]
             save(state_path, state)
@@ -1815,7 +1909,11 @@ def execute_task(args, config, task, history_root):
                     if role == 'coordinator':
                         delivery['decision_retry'] = max(int(p.name[:4]) for p in history.glob('[0-9][0-9][0-9][0-9]-attempt.json'))
                         save(state_path, state)
-                status, detail = invoke(command, role, follow_prompt, config, active_registry, active_registry_path, history, phase,
+                invocation_config = dict(config)
+                invocation_config['codex_yolo'] = (role in ('worker', 'working_reviewer', 'independent_reviewer') and
+                                                    state.get('yolo_active', False) and
+                                                    config.get('allow_temporary_elevation', False))
+                status, detail = invoke(command, role, follow_prompt, invocation_config, active_registry, active_registry_path, history, phase,
                                         follow_previous, follow_retry_used,
                                         decision_suffix='-message-' + delivery['ids'][0] + (('-retry-' + str(delivery['decision_retry'])) if delivery.get('decision_retry') else ''),
                                         project_config_path=getattr(args, 'config_path', None))
@@ -1854,8 +1952,77 @@ def execute_task(args, config, task, history_root):
                 state.pop('last_worker_report', None)
             if phase in ('implement', 'worker_fix', 'reviewer_fix'):
                 state['review_complete'] = state['tests_complete'] = False
-                state['implementation_complete'] = status == 'PASS'
-            if mode == 'tests_only' and phase not in ('make_decision', 'coordinator') and status not in ('BLOCKED', 'DECISION_REQUIRED'):
+                if status != 'DOWNGRADE':
+                    state['implementation_complete'] = status == 'PASS'
+            elevated_call = bool(role in ('worker', 'working_reviewer', 'independent_reviewer') and state.pop('yolo_active', False))
+            if elevated_call:
+                state.pop('approved_upgrade_request', None)
+                state.pop('upgrade_approval_reason', None)
+            if role in ('worker', 'working_reviewer', 'independent_reviewer'):
+                state.pop('upgrade_declined', None)
+            if elevated_call and status == 'DOWNGRADE':
+                state['upgrade_declined'] = False
+                state['feedback'] = "Your session rights were downgraded. Go ahead. " + detail
+                state['phase'] = phase
+            elif elevated_call and status in ('PASS', 'CHANGES_REQUIRED'):
+                if role == 'worker' and phase in ('implement', 'worker_fix'):
+                    state['implementation_complete'] = False
+                state['feedback'] = ('Your session rights were downgraded. Continue under normal permissions. '
+                                     'The elevated invocation did not return DOWNGRADE; inspect the work it completed '
+                                     'and continue the task without repeating completed operations.\n' + detail)
+                state['phase'] = phase
+            elif (status == 'UPGRADE' and
+                  ((role == 'worker' and phase in ('implement', 'worker_fix')) or
+                   (role == 'working_reviewer' and phase in ('working_review', 'reviewer_fix')) or
+                   (role == 'independent_reviewer' and phase == 'independent_review'))):
+                state['upgrade_declined'] = False
+                if not config.get('allow_temporary_elevation', False):
+                    message = ELEVATION_DISABLED_MESSAGE
+                    state['phase'] = 'stopped'
+                    state['stopped_phase'] = phase
+                    state['stop_reason'] = 'elevation_disabled'
+                    state['feedback'] = message + '\nOriginal request: ' + detail
+                    emit_workflow_event('system', message)
+                else:
+                    state['checkpoint_origin'] = phase
+                    state['checkpoint_status'] = 'UPGRADE'
+                    state['checkpoint_detail'] = detail
+                    state['phase'] = 'coordinator'
+                    emit_workflow_event('system', 'Workflow role requested temporary full access; coordinator review is required.')
+            elif phase == 'coordinator' and state.get('checkpoint_status') == 'UPGRADE':
+                origin = state.get('checkpoint_origin', 'implement')
+                upgrade_request = state.get('checkpoint_detail', '')
+                state.pop('checkpoint_status', None)
+                state.pop('checkpoint_detail', None)
+                state.pop('checkpoint_origin', None)
+                if status == 'UPGRADE_APPROVED':
+                    if config.get('allow_temporary_elevation', False):
+                        state['yolo_active'] = True
+                        state['upgrade_declined'] = False
+                        state['approved_upgrade_request'] = upgrade_request
+                        state['upgrade_approval_reason'] = detail
+                        state['feedback'] = ('Your full access request was approved. Perform only the requested operation, '
+                                             'then return DOWNGRADE.')
+                        state['phase'] = origin
+                        emit_workflow_event('system', 'Coordinator approved one full-access role invocation.')
+                    else:
+                        state['yolo_active'] = False
+                        state['stop_reason'] = 'elevation_disabled'
+                        state['stopped_phase'] = origin
+                        state['phase'] = 'stopped'
+                        state['feedback'] = ELEVATION_DISABLED_MESSAGE + '\nOriginal request: ' + upgrade_request
+                        emit_workflow_event('system', ELEVATION_DISABLED_MESSAGE)
+                elif status == 'UPGRADE_DECLINED':
+                    state['yolo_active'] = False
+                    state['upgrade_declined'] = True
+                    state['feedback'] = 'UPGRADE_DECLINED ' + detail
+                    state['phase'] = origin
+                    emit_workflow_event('system', 'Coordinator declined full access and provided an alternative.')
+                else:
+                    state['yolo_active'] = False
+                    state['phase'] = 'stopped'
+                    state['feedback'] = 'Full access request was not approved. ' + detail
+            elif mode == 'tests_only' and phase not in ('make_decision', 'coordinator') and status not in ('BLOCKED', 'DECISION_REQUIRED'):
                 if status == 'PASS':
                     state['tests_complete'] = True
                     state['phase'] = 'done' if state.get('review_complete') else 'deferred'
@@ -2011,7 +2178,8 @@ def execute_task(args, config, task, history_root):
                         session['tasks'] += 1
                     save(registry_path, registry)
             if state['phase'] == 'stopped':
-                state['stopped_phase'] = phase
+                if state.get('stop_reason') != 'elevation_disabled':
+                    state['stopped_phase'] = phase
             save(state_path, state)
             control.role = None
             if state['phase'] in ('done', 'deferred'):
@@ -2569,6 +2737,7 @@ def create_console_control(args, config):
         run_args.status = False
         def work():
             _workflow_events.sink = control.event_sink
+            _workflow_events.activity_sink = control.activity_sink
             try:
                 for identifier in selected:
                     run_args.resume_task = identifier
@@ -2585,6 +2754,7 @@ def create_console_control(args, config):
                     control.task = None
                 control.report('Console ready. Use /help for commands.', flush=True)
                 _workflow_events.sink = None
+                _workflow_events.activity_sink = None
         if control.data.get('pause'):
             control.data['pause'] = False
             control.persist()
@@ -2645,6 +2815,7 @@ def create_console_control(args, config):
         run_args.status = False
         def work():
             _workflow_events.sink = control.event_sink
+            _workflow_events.activity_sink = control.activity_sink
             try:
                 execute(run_args)
                 # Continue the ordinary queue after the selected task completes.
@@ -2665,6 +2836,7 @@ def create_console_control(args, config):
                     control.task = None
                 control.report('Console ready. Use /help for commands.', flush=True)
                 _workflow_events.sink = None
+                _workflow_events.activity_sink = None
         control.running = threading.Thread(target=work, daemon=False)
         if control.data.get('pause'):
             control.data['pause'] = False
@@ -2705,9 +2877,11 @@ def create_console_control(args, config):
                 if state_path.is_file():
                     state = json.loads(state_path.read_text(encoding='utf-8-sig'))
                     phase = state['phase'] if state['phase'] != 'stopped' else state.get('stopped_phase', 'working_review')
-                    if state.get('in_progress') and WORKFLOW_PHASES.get(phase) != role:
+                    interrupted_role = WORKFLOW_PHASES.get(phase)
+                    if state.get('in_progress') and interrupted_role != role:
                         raise RuntimeError(f"Recover the interrupted {WORKFLOW_PHASES.get(phase)} call on "
-                                           f"task {selected['id']} before switching roles.")
+                                           f"task {selected['id']} before switching roles. "
+                                           f"Execute `/resume {interrupted_role}`")
                 launch(role, selected['id'], handoff=text)
             else:
                 identifier = selected['id'] if selected else None
@@ -2741,6 +2915,7 @@ def create_console_control(args, config):
             settings = dict(role_settings(config, role))
             settings.update(project_dir=config.get('project_dir', str(ROOT)),
                             task_dir=config.get('task_dir'), orch_history_dir=config.get('orch_history_dir'),
+                            activity_sink=control.activity_sink,
                             independent_reviewer_sandbox=reviewer_sandbox(config),
                             tool_commands=config.get('tool_commands', {}),
                             codex_skip_git_repo_check=config.get('codex_skip_git_repo_check', False))

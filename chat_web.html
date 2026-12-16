@@ -15,7 +15,7 @@ header p { color: var(--muted); font-size: 13px; margin: 4px 0 0; }
 main { flex: 1; overflow-y: auto; padding: 28px 24px 12px; }
 #history { max-width: 812px; min-height: 100%; margin: auto; display: flex; flex-direction: column; gap: 0; }
 .chat-message-list, .chat-activity-list { display: flex; flex-direction: column; gap: 24px; }
-.chat-activity-list { margin-top: auto; padding-top: 32px; }
+.chat-activity-list { margin-top: auto; padding-top: 32px; gap: 4px; }
 .chat-activity-list:empty { padding-top: 0; }
 #older-status { max-width: 812px; margin: 0 auto 16px; color: var(--muted); text-align: center; font-size: 12px; }
 .empty { margin: 12vh auto 0; text-align: center; color: var(--soft); line-height: 1.6; }
@@ -34,6 +34,8 @@ main { flex: 1; overflow-y: auto; padding: 28px 24px 12px; }
 .turn .text pre .copy-button { position: absolute; top: 6px; right: 6px; background: var(--surface); }
 .turn .label { color: var(--label); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
 .turn .text { overflow-wrap: anywhere; line-height: 1.6; }
+#history .turn .text, #message { font-size: calc(15px - 1pt); }
+#history .turn .text { line-height: 1.55; }
 .turn .text-block + .text-block { margin-top: 1em; }
 .turn .text-block > :first-child { margin-top: 0; }
 .turn .text-block > :last-child { margin-bottom: 0; }
@@ -51,6 +53,11 @@ main { flex: 1; overflow-y: auto; padding: 28px 24px 12px; }
 .turn.user .text { background: var(--user); padding: 13px 16px; border-radius: 12px; }
 .turn.error .text { color: var(--error); }
 .activity { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; }
+.message-actions { margin-top: 8px; color: var(--muted); font-size: 12px; }
+.message-actions summary { width: fit-content; cursor: pointer; }
+.message-actions ul { margin: 6px 0; padding-inline-start: 20px; }
+.message-actions li { margin: 4px 0; overflow-wrap: anywhere; }
+.message-actions code { white-space: pre-wrap; overflow-wrap: anywhere; }
 .spinner { width: 15px; height: 15px; border: 2px solid var(--border); border-top-color: var(--button); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2s; } }
@@ -149,6 +156,8 @@ dialog::backdrop { background: #0009; }
 .task-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.5; }
 #reset-dialog, #force-reset-dialog { width: min(460px, 92vw); }
 #codex-approval-dialog { width: min(480px, 92vw); padding: 16px; }
+#discard-changes-dialog { width: max-content; max-width: calc(100vw - 32px); padding: 16px; }
+#discard-changes-dialog p { white-space: nowrap; }
 #prompts-dialog, #project-settings-dialog { width: min(720px, 92vw); }
 :is(#reset-dialog, #force-reset-dialog, #prompts-dialog, #project-settings-dialog) { padding: 16px; }
 :is(#reset-dialog, #force-reset-dialog, #prompts-dialog, #project-settings-dialog) h2 { margin: 0 0 6px; font-size: 17px; }
@@ -164,6 +173,8 @@ dialog::backdrop { background: #0009; }
 :is(#prompts-path, #project-settings-path, #prompts-status, #reset-status):empty { display: none; }
 #project-settings-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
 #project-settings-fields .task-meta, #prompts-fields .task-meta { margin: 8px 0 0; }
+#project-settings-fields .workflow-fix-note { margin: 0; }
+.workflow-limit { margin-top: 8px; }
 .config-section { border: 0; border-top: 1px solid var(--border); margin: 16px 0 0; padding: 12px 0 0; }
 .config-section legend { font-weight: 700; padding: 0 8px 0 0; }
 .config-row { display: grid; gap: 4px; margin: 10px 0; }
@@ -178,6 +189,7 @@ dialog::backdrop { background: #0009; }
 #project-settings-status:not(:empty) { margin-top: 8px; }
 #project-settings-status ul { margin: 6px 0 0; padding-inline-start: 1.25rem; }
 .workflow-reviewer-option { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
+.workflow-fix-option { margin-bottom: 12px; }
 .workflow-mode-guide { margin-top: 12px; font-size: 13px; }
 .workflow-mode-guide summary { width: fit-content; cursor: pointer; font-weight: 600; }
 .workflow-mode-guide dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; margin: 8px 0 0; }
@@ -185,11 +197,17 @@ dialog::backdrop { background: #0009; }
 .workflow-mode-guide dd { margin: 0; }
 .workflow-mode-guide > strong { display: block; margin-top: 14px; }
 @media (max-width: 480px) { .workflow-mode-guide dl { display: block; } .workflow-mode-guide dd + dt { margin-top: 6px; } }
-.agent-setting-row { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(120px, 2fr) minmax(90px, 1fr); gap: 6px 10px; align-items: center; }
+.agent-setting-row { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(110px, 2fr) minmax(85px, 1fr) minmax(78px, .8fr); gap: 6px 10px; align-items: center; }
 .agent-setting-row + .agent-setting-row { margin-top: 5px; }
-.agent-setting-row input, #workflow-mode, #worker-handoff-limit { min-width: 0; width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--form-border); border-radius: 7px; padding: 7px; font: inherit; }
+.agent-setting-row :is(input, select), #workflow-mode, #worker-handoff-limit, #max-worker-loops, #max-reviewer-loops { min-width: 0; width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--form-border); border-radius: 7px; padding: 7px; font: inherit; }
+.settings-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.backend-choice { display: flex; align-items: center; gap: 8px; margin: 4px 0 12px; }
+.backend-choice select { color: var(--text); background: var(--bg); border: 1px solid var(--form-border); border-radius: 7px; padding: 6px; font: inherit; }
+#update-intelligence-choices { display: grid; place-items: center; width: 34px; height: 34px; padding: 5px; background: transparent; color: var(--muted); border: 0; }
+#update-intelligence-choices:hover { color: var(--text); background: var(--icon-hover); }
+#update-intelligence-choices svg { width: 23px; height: 23px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .agent-setting-row input { padding-block: 5px; }
-@media (max-width: 520px) { .agent-setting-row { grid-template-columns: 1fr 1fr; } .agent-setting-row strong { grid-column: span 2; } }
+@media (max-width: 520px) { .agent-setting-row { grid-template-columns: 1fr 1fr; } .agent-setting-row strong, .agent-setting-row select:last-child { grid-column: span 2; } .settings-column-headings { display: none; } }
 #prompt-target { max-width: 100%; padding: 6px; }
 #prompt-preview { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #prompt-text { field-sizing: content; min-height: 3lh; max-height: min(48dvh, 360px); margin-top: 8px; padding: 8px; border: 1px solid var(--form-border); border-radius: 8px; }
@@ -276,7 +294,12 @@ dialog::backdrop { background: #0009; }
   <p id="prompts-status" role="status"></p>
 </dialog>
 <dialog id="project-settings-dialog" aria-labelledby="project-settings-title">
-  <h2 id="project-settings-title"></h2>
+  <div class="settings-heading">
+    <h2 id="project-settings-title"></h2>
+    <button type="button" id="update-intelligence-choices" aria-label="Update choices" title="Update choices from Codex" hidden>
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 17H6a4 4 0 0 1-.7-7.9A7 7 0 0 1 18.8 8a4.5 4.5 0 0 1-.3 9H17"/><path d="M12 12v9m-4-4 4 4 4-4"/></svg>
+    </button>
+  </div>
   <p class="task-meta" id="project-settings-path"></p>
   <form id="project-settings-form">
     <fieldset id="project-settings-fields" aria-label="Settings" hidden></fieldset>
@@ -324,6 +347,14 @@ dialog::backdrop { background: #0009; }
   </div>
   <p id="force-reset-status" role="status"></p>
 </dialog>
+<dialog id="discard-changes-dialog" aria-labelledby="discard-changes-title">
+  <h2 id="discard-changes-title">Discard your changes?</h2>
+  <p>Do you want to discard your changes?</p>
+  <div class="task-actions">
+    <button type="button" id="discard-changes-confirm">Discard</button>
+    <button type="button" id="discard-changes-return">Keep editing</button>
+  </div>
+</dialog>
 <script src="/assets/markdown-it-15.0.3.min.js"></script>
 <script>
 const markdown = typeof window.markdownit === 'function' ? window.markdownit({html: false, breaks: true}).disable('image') : null;
@@ -365,6 +396,36 @@ function requestDialogClose(dialog) {
   if (typeof dialog.requestClose === 'function') dialog.requestClose();
   else if (dialog.dispatchEvent(new Event('cancel', {cancelable: true}))) dialog.close();
 }
+const discardChangesDialog = document.querySelector('#discard-changes-dialog');
+let discardTargetDialog = null;
+const dialogSnapshots = new Map();
+function snapshotDialog(dialog, getValues) {
+  dialogSnapshots.set(dialog, {getValues, values: structuredClone(getValues())});
+}
+function dialogHasChanges(dialog) {
+  const snapshot = dialogSnapshots.get(dialog);
+  return Boolean(snapshot && JSON.stringify(snapshot.getValues()) !== JSON.stringify(snapshot.values));
+}
+function guardDialogClose(event, dialog) {
+  if (!dialogHasChanges(dialog)) return;
+  event.preventDefault();
+  discardTargetDialog = dialog;
+  if (!discardChangesDialog.open) discardChangesDialog.showModal();
+}
+document.querySelector('#discard-changes-confirm').addEventListener('click', () => {
+  const dialog = discardTargetDialog;
+  discardTargetDialog = null;
+  discardChangesDialog.close();
+  if (dialog?.open) dialog.close();
+});
+document.querySelector('#discard-changes-return').addEventListener('click', () => {
+  discardTargetDialog = null;
+  discardChangesDialog.close();
+});
+for (const id of ['prompts-dialog', 'project-settings-dialog', 'reset-dialog']) {
+  const dialog = document.querySelector('#' + id);
+  dialog.addEventListener('cancel', event => guardDialogClose(event, dialog));
+}
 for (const dialog of document.querySelectorAll('dialog')) {
   const outside = event => {
     if (event.target !== dialog) return false;
@@ -378,6 +439,14 @@ for (const dialog of document.querySelectorAll('dialog')) {
     if (startedOutside && outside(event)) requestDialogClose(dialog);
     startedOutside = false;
   });
+}
+
+async function guiFetch(url, options) {
+  try {
+    return await fetch(url, options);
+  } catch {
+    throw new Error('Cannot connect to the server. Check that the orchestrator is running.');
+  }
 }
 
 function postSettings(url, data) {
@@ -403,6 +472,7 @@ let promptLoad = 0;
 document.querySelector('#open-prompts').addEventListener('click', async () => {
   projectMenu.open = false;
   const load = ++promptLoad;
+  dialogSnapshots.delete(promptsDialog);
   promptsFields.hidden = true;
   savePrompts.disabled = true;
   promptsPath.textContent = '';
@@ -413,6 +483,7 @@ document.querySelector('#open-prompts').addEventListener('click', async () => {
     if (!promptsDialog.open || load !== promptLoad) return;
     promptSnapshot = snapshot;
     promptDraft = structuredClone(snapshot.prompts);
+    snapshotDialog(promptsDialog, () => promptDraft);
     promptsPath.textContent = snapshot.path;
     showPrompt();
     promptsFields.hidden = false;
@@ -439,7 +510,7 @@ promptText.addEventListener('input', () => {
   savePrompts.disabled = false;
   promptsStatus.textContent = '';
 });
-cancelPrompts.addEventListener('click', () => promptsDialog.close());
+cancelPrompts.addEventListener('click', () => requestDialogClose(promptsDialog));
 promptsDialog.addEventListener('cancel', event => {
   if (cancelPrompts.disabled) event.preventDefault();
 });
@@ -481,6 +552,7 @@ const settingsStatus = document.querySelector('#project-settings-status');
 const settingsClose = document.querySelector('#close-project-settings');
 const settingsPath = document.querySelector('#project-settings-path');
 const settingsTitle = document.querySelector('#project-settings-title');
+const settingsRefresh = document.querySelector('#update-intelligence-choices');
 const roleLabels = {
   worker: 'Worker', working_reviewer: 'Working reviewer', independent_reviewer: 'Independent reviewer',
   coordinator: 'Coordinator', communicator: 'Communicator', decision_maker: 'Decision maker'
@@ -494,34 +566,72 @@ const modeDescriptions = {
 let settingsSnapshot, settingsEndpoint, readSettings, settingsLoad = 0;
 let settingsSaving = false;
 
-function intelligenceFields(data) {
+function intelligenceFields(data, draft = {}) {
+  const backendRow = document.createElement('label'); backendRow.className = 'backend-choice';
+  const backend = document.createElement('select'); backend.add(new Option('Codex', 'codex')); backend.value = data.backend;
+  backendRow.append('Backend ', backend); settingsFields.append(backendRow);
   const header = document.createElement('div'); header.className = 'agent-setting-row settings-column-headings';
-  for (const label of ['Role', 'Model', 'Reasoning effort']) {
+  for (const label of ['Role', 'Model', 'Reasoning effort', 'Speed']) {
     const item = document.createElement('span'); item.textContent = label; header.append(item);
   }
   settingsFields.append(header);
   const rows = [];
+  const catalog = new Map((data.choices || []).map(choice => [choice.model, choice]));
   for (const [role, values] of Object.entries(data.roles)) {
     const row = document.createElement('div'); row.className = 'agent-setting-row';
     const name = document.createElement('strong'); name.textContent = roleLabels[role]; row.append(name);
-    const inputs = {};
-    for (const [key, label] of [['model', 'model'], ['reasoning_effort', 'reasoning effort']]) {
-      const input = document.createElement('input');
-      input.type = "text"; input.value = values[key]; input.required = true; input.maxLength = 200; input.spellcheck = false;
-      input.setAttribute('aria-label', roleLabels[role] + ' ' + label);
-      row.append(input); inputs[key] = input;
+    const current = draft[role] || values;
+    const model = document.createElement('select'), effort = document.createElement('select'), speed = document.createElement('select');
+    model.required = effort.required = speed.required = true;
+    model.setAttribute('aria-label', roleLabels[role] + ' model');
+    effort.setAttribute('aria-label', roleLabels[role] + ' reasoning effort');
+    speed.setAttribute('aria-label', roleLabels[role] + ' speed');
+    speed.add(new Option('Normal', 'normal'));
+    speed.add(new Option('Fast', 'fast'));
+    speed.value = current.speed || 'normal';
+    for (const choice of catalog.values()) {
+      model.add(new Option(choice.label + (choice.label !== choice.model ? ' · ' + choice.model : '') +
+        (choice.hidden ? ' (hidden)' : ''), choice.model));
     }
-    rows.push([role, inputs]); settingsFields.append(row);
+    if (!catalog.has(current.model)) model.add(new Option(current.model + ' (configured)', current.model));
+    model.value = current.model;
+    function updateEfforts(selected, keepConfigured) {
+      const choice = catalog.get(model.value);
+      const efforts = choice ? choice.efforts : [];
+      effort.replaceChildren();
+      for (const value of efforts) effort.add(new Option(value, value));
+      if (keepConfigured && selected && !efforts.includes(selected)) effort.add(new Option(selected + ' (configured)', selected));
+      const next = [...effort.options].some(option => option.value === selected) ? selected :
+        choice && efforts.includes(choice.default_effort) ? choice.default_effort : efforts[0];
+      if (next) effort.value = next;
+    }
+    function updateSpeed() {
+      const available = catalog.get(model.value)?.fast_available;
+      speed.options[1].disabled = available === false;
+      speed.options[1].textContent = available === false ? 'Fast (unavailable)' : 'Fast';
+    }
+    updateEfforts(current.reasoning_effort, true);
+    updateSpeed();
+    model.addEventListener('change', () => {
+      updateEfforts(effort.value, false);
+      updateSpeed();
+      if (speed.options[1].disabled) speed.value = 'normal';
+    });
+    row.append(model, effort, speed);
+    rows.push([role, {model, reasoning_effort:effort, speed}]); settingsFields.append(row);
   }
   if (data.communicator_inherits) {
     const note = document.createElement('p'); note.className = 'task-meta';
     note.textContent = 'The Communicator inherits the Coordinator’s settings until you give it its own.';
     settingsFields.append(note);
   }
+  const speedNote = document.createElement('p'); speedNote.className = 'task-meta';
+  speedNote.textContent = 'Fast mode can use your allowance or credits at a higher rate. Availability depends on the model and account.';
+  settingsFields.append(speedNote);
   return () => {
     const changes = {};
     for (const [role, inputs] of rows) {
-      const settings = {model: inputs.model.value.trim(), reasoning_effort: inputs.reasoning_effort.value.trim()};
+      const settings = {model: inputs.model.value.trim(), reasoning_effort: inputs.reasoning_effort.value.trim(), speed: inputs.speed.value};
       if (Object.keys(settings).some(key => settings[key] !== data.roles[role][key])) changes[role] = settings;
     }
     return {changes};
@@ -546,18 +656,32 @@ function modeFields(data) {
   autoOption.append(autoDecide, 'Auto decide');
   const autoNote = document.createElement('p'); autoNote.className = 'task-meta';
   autoNote.textContent = 'When a role requests a decision, the decision maker chooses a default and may propose tasks and dependencies. The coordinator applies the plan; prerequisites run before the original role resumes.';
-  const fixOption = document.createElement('label'); fixOption.className = 'workflow-reviewer-option';
+  const fixOption = document.createElement('label'); fixOption.className = 'workflow-reviewer-option workflow-fix-option';
   const directFix = document.createElement('input'); directFix.type = 'checkbox';
   directFix.checked = data.initial_rework_by === 'working_reviewer';
   fixOption.append(directFix, 'Reviewer fixes directly — don’t send review findings back to the worker');
-  const fixNote = document.createElement('p'); fixNote.className = 'task-meta';
+  const fixNote = document.createElement('p'); fixNote.className = 'task-meta workflow-fix-note';
   fixNote.textContent = 'An explicitly unfinished implementation can still be returned to the worker before review.';
   const limitLabel = document.createElement('label'); limitLabel.htmlFor = 'worker-handoff-limit';
   limitLabel.textContent = 'Maximum worker review handoffs before the reviewer fixes directly';
+  limitLabel.title = 'After working review finds changes, this many times the worker may fix them before the working reviewer fixes remaining findings directly. The unfinished-work and working-review correction limit caps the overall correction loop; independent-review corrections use their own limit.';
   const limit = document.createElement('input'); limit.id = 'worker-handoff-limit'; limit.type = 'number';
   limit.min = '0'; limit.step = '1'; limit.required = true; limit.value = data.max_worker_handoffs;
-  const updateLimit = () => { limit.disabled = directFix.checked; limitLabel.hidden = directFix.checked; limit.hidden = directFix.checked; };
+  const handoffRow = document.createElement('div'); handoffRow.className = 'workflow-limit'; handoffRow.append(limitLabel, limit);
+  const updateLimit = () => { limit.disabled = directFix.checked; handoffRow.hidden = directFix.checked; };
   directFix.addEventListener('change', updateLimit); updateLimit();
+  const workerLoopsLabel = document.createElement('label'); workerLoopsLabel.htmlFor = 'max-worker-loops';
+  workerLoopsLabel.textContent = 'Maximum unfinished-work continuations and reviewer correction cycles';
+  workerLoopsLabel.title = 'Caps unfinished-work returns to the worker and correction rounds after working review. If worker handoffs are enabled, the worker handoff limit decides how many findings go to the worker before the working reviewer fixes directly; this limit caps the overall working-review correction loop. Independent-review corrections use their own limit.';
+  const workerLoops = document.createElement('input'); workerLoops.id = 'max-worker-loops'; workerLoops.type = 'number';
+  workerLoops.min = '0'; workerLoops.step = '1'; workerLoops.required = true; workerLoops.value = data.max_worker_loops;
+  const reviewerLoopsLabel = document.createElement('label'); reviewerLoopsLabel.htmlFor = 'max-reviewer-loops';
+  reviewerLoopsLabel.textContent = 'Maximum independent-review correction cycles';
+  reviewerLoopsLabel.title = 'After working review passes, this allows the independent reviewer to request this many correction rounds. Each round is fixed and reviewed again; if findings remain after the limit, the workflow goes to the coordinator. This is separate from worker handoffs and working-review limits.';
+  const reviewerLoops = document.createElement('input'); reviewerLoops.id = 'max-reviewer-loops'; reviewerLoops.type = 'number';
+  reviewerLoops.min = '0'; reviewerLoops.step = '1'; reviewerLoops.required = true; reviewerLoops.value = data.max_reviewer_loops;
+  const reviewerLoopsRow = document.createElement('div'); reviewerLoopsRow.className = 'workflow-limit';
+  reviewerLoopsRow.append(reviewerLoopsLabel, reviewerLoops);
   const guide = document.createElement('details'); guide.className = 'workflow-mode-guide';
   const summary = document.createElement('summary'); summary.textContent = 'What each mode does';
   const descriptions = document.createElement('dl');
@@ -573,23 +697,26 @@ function modeFields(data) {
   const followUp = document.createElement('p'); followUp.className = 'task-meta';
   followUp.textContent = 'For implemented tasks with checks still pending, choose Rigorous for both review and tests, Implement and review for the missing review, or Implement and test for the missing tests. Tasks are selected in queue order, subject to dependencies. Rigorous and Implement and review can also start new tasks.';
   guide.append(summary, descriptions, note, followUpHeading, followUp);
-  settingsFields.append(label, select, guide, reviewerOption, reviewerNote, autoOption, autoNote, fixOption, fixNote, limitLabel, limit);
+  settingsFields.append(label, select, guide, reviewerOption, reviewerNote, autoOption, autoNote,
+    fixOption, workerLoopsLabel, workerLoops, fixNote, handoffRow, reviewerLoopsRow);
   return () => ({mode: select.value, independent_reviewer_enabled: independentReviewer.checked,
-    initial_rework_by: directFix.checked ? 'working_reviewer' : 'worker', max_worker_handoffs: Number(limit.value), auto_decide: autoDecide.checked});
+    initial_rework_by: directFix.checked ? 'working_reviewer' : 'worker', max_worker_handoffs: Number(limit.value),
+    max_worker_loops: Number(workerLoops.value), max_reviewer_loops: Number(reviewerLoops.value), auto_decide: autoDecide.checked});
 }
 
 function configFields(data) {
   const values = data.values, controls = new Map();
   const note = document.createElement('p'); note.className = 'task-meta';
-  note.textContent = 'Automatic commits apply immediately, including to the current task. Completed tasks per role session applies to session rotation when the next task starts and can be changed during active work. Pause work and restart to apply other configuration changes. Command-line overrides take precedence. Task or history path changes do not move existing data.';
+  note.textContent = 'Automatic commits apply immediately, including to the current task. Completed tasks per role session applies to session rotation when the next task starts and can be changed during active work. Temporary full-access escalation applies to new requests immediately; a running Codex call keeps the permissions it started with. Pause work and restart to apply other configuration changes. Command-line overrides take precedence. Task or history path changes do not move existing data.';
   settingsFields.append(note);
   function section(title) {
     const fieldset = document.createElement('fieldset'); fieldset.className = 'config-section';
     const legend = document.createElement('legend'); legend.textContent = title; fieldset.append(legend); settingsFields.append(fieldset); return fieldset;
   }
-  function field(parent, key, label, type, help, options) {
+  function field(parent, key, label, type, help, options, tooltip) {
     const row = document.createElement('div'); row.className = 'config-row';
     const labelEl = document.createElement('label'); labelEl.htmlFor = 'config-' + key; labelEl.textContent = label;
+    if (tooltip) labelEl.title = tooltip;
     const input = document.createElement(type === 'select' ? 'select' : type === 'json' ? 'textarea' : 'input');
     input.id = labelEl.htmlFor;
     if (type === 'select') for (const [value, text] of options) input.add(new Option(text, value));
@@ -635,10 +762,10 @@ function configFields(data) {
   field(run, 'schedule', 'Task scheduling', 'select', '', [['', 'Default (fixed order)'], ['fixed', 'Fixed order'], ['dependencies', 'Dependencies']]);
   field(run, 'portable_config', 'Keep paths portable', 'checkbox', 'Prevent the runner from saving resolved paths and command-line overrides into the project config.');
   field(run, 'codex_skip_git_repo_check', 'Allow Codex outside a Git repository', 'checkbox', 'When enabled, Codex calls use --skip-git-repo-check. This is saved for this project and takes effect immediately; Git-based features still require a Git repository.');
+  field(run, 'allow_temporary_elevation', 'Allow temporary full-access escalation', 'checkbox', '', null,
+    'When enabled, the coordinator may approve a worker or reviewer request for one Codex call with --yolo; when disabled, requests are declined and the task pauses for you to enable this setting and resume.');
   field(run, 'independent_reviewer_sandbox', 'Independent reviewer sandbox', 'select', 'Inherited setting currently: ' + data.effective_sandbox, [['', 'Inherit global setting'], ['workspace-write', 'Workspace write'], ['read-only', 'Read only']]);
-  const limits = section('Review and sessions');
-  field(limits, 'max_worker_loops', 'Maximum unfinished-work continuations and reviewer correction cycles', 'number', 'The separate worker handoff limit is in Workflow mode.');
-  field(limits, 'max_reviewer_loops', 'Maximum independent-review correction cycles', 'number');
+  const limits = section('Role session lifetime');
   field(limits, 'tasks_per_session', 'Completed tasks per role session', 'number', 'Used when task session groups are disabled or not configured. Changes apply when the next task starts; the current task keeps its existing role session.');
   fieldWithLeadingToggle(limits, 'task_group_sessions', 'Task session groups (JSON)',
     'Uncheck to ignore the configured groups while keeping their JSON here. Role sessions will use the normal shared session.',
@@ -680,22 +807,42 @@ function configFields(data) {
   };
 }
 
-function showProjectFields(data) {
+function showProjectFields(data, draft = {}) {
   settingsSnapshot = data;
   settingsPath.textContent = data.path;
   settingsFields.replaceChildren();
-  readSettings = settingsEndpoint === '/api/agent-intelligence' ? intelligenceFields(data) :
+  readSettings = settingsEndpoint === '/api/agent-intelligence' ? intelligenceFields(data, draft) :
     settingsEndpoint === '/api/project-settings' ? configFields(data) : modeFields(data);
   settingsFields.hidden = false;
 }
+async function refreshIntelligenceChoices() {
+  if (settingsSaving || settingsEndpoint !== '/api/agent-intelligence') return;
+  const draft = readSettings().changes;
+  settingsSaving = settingsSave.disabled = settingsFields.disabled = settingsClose.disabled = settingsRefresh.disabled = true;
+  settingsStatus.textContent = 'Loading Codex model choices…';
+  try {
+    const data = await postSettings('/api/agent-intelligence/choices', {backend:settingsSnapshot.backend});
+    showProjectFields(data, draft);
+    settingsStatus.textContent = '';
+  } catch (error) {
+    settingsStatus.textContent = error.message;
+  } finally {
+    settingsSaving = settingsFields.disabled = settingsClose.disabled = settingsRefresh.disabled = false;
+    settingsSave.disabled = !Object.keys(readSettings().changes).length;
+  }
+}
+settingsRefresh.addEventListener('click', refreshIntelligenceChoices);
 async function openProjectSettings(endpoint, title, saveLabel) {
   projectMenu.open = false;
   const load = ++settingsLoad;
   settingsEndpoint = endpoint;
+  settingsRefresh.hidden = endpoint !== '/api/agent-intelligence';
+  settingsRefresh.disabled = true;
   settingsTitle.textContent = title;
   settingsSave.textContent = saveLabel;
   settingsSave.disabled = true;
   settingsFields.hidden = true;
+  dialogSnapshots.delete(settingsDialog);
   settingsPath.textContent = '';
   settingsStatus.textContent = 'Loading…';
   settingsDialog.showModal();
@@ -703,7 +850,11 @@ async function openProjectSettings(endpoint, title, saveLabel) {
     const data = await taskRequest(endpoint);
     if (load !== settingsLoad || !settingsDialog.open) return;
     showProjectFields(data);
+    snapshotDialog(settingsDialog, () => [...settingsFields.querySelectorAll('input, select, textarea')].map(input =>
+      input.type === 'checkbox' || input.type === 'radio' ? [input.type, input.checked] : [input.type, input.value]));
     settingsStatus.textContent = '';
+    settingsRefresh.disabled = false;
+    if (endpoint === '/api/agent-intelligence' && !data.choices) await refreshIntelligenceChoices();
   } catch (error) {
     if (load === settingsLoad) settingsStatus.textContent = error.message;
   }
@@ -728,12 +879,12 @@ document.querySelector('#project-settings-form').addEventListener('submit', asyn
   let edit;
   try { edit = readSettings(); } catch (error) { settingsStatus.textContent = error.message; return; }
   const intelligence = settingsEndpoint === '/api/agent-intelligence';
-  if ((intelligence || settingsEndpoint === '/api/project-settings') && !Object.keys(edit.changes).length) { settingsSave.disabled = true; return; }
-  settingsSaving = settingsSave.disabled = settingsFields.disabled = settingsClose.disabled = true;
+  if ((intelligence || settingsEndpoint === '/api/project-settings') && !Object.keys(edit.changes).length) { settingsDialog.close(); return; }
+  settingsSaving = settingsSave.disabled = settingsFields.disabled = settingsClose.disabled = settingsRefresh.disabled = true;
   settingsStatus.textContent = intelligence ? 'Validating model and reasoning settings…' : 'Saving…';
   try {
-    showProjectFields(await postSettings(settingsEndpoint, {...edit, version: settingsSnapshot.version}));
-    settingsStatus.textContent = intelligence ? 'Validated and saved.' : settingsEndpoint === '/api/project-settings' ? (settingsSnapshot.restart_required ? 'Saved. Restart the orchestrator to apply the remaining settings.' : 'Saved and applied.') : 'Saved. Applies to the next task or resume.';
+    await postSettings(settingsEndpoint, {...edit, version: settingsSnapshot.version});
+    settingsDialog.close();
   } catch (error) {
     settingsStatus.textContent = error.message;
     if (Array.isArray(error.findings) && error.findings.length) {
@@ -747,7 +898,7 @@ document.querySelector('#project-settings-form').addEventListener('submit', asyn
     }
     settingsSave.disabled = false;
   } finally {
-    settingsSaving = settingsFields.disabled = settingsClose.disabled = false;
+    settingsSaving = settingsFields.disabled = settingsClose.disabled = settingsRefresh.disabled = false;
   }
 });
 
@@ -764,6 +915,7 @@ const roleCheckboxes = [...resetRoles.querySelectorAll('input')];
 document.querySelector('#open-reset').addEventListener('click', () => {
   projectMenu.open = false;
   for (const box of roleCheckboxes) box.checked = false;
+  snapshotDialog(resetDialog, () => roleCheckboxes.map(box => box.checked));
   resetButton.disabled = true;
   resetStatus.textContent = '';
   resetDialog.showModal();
@@ -772,7 +924,7 @@ resetRoles.addEventListener('change', () => {
   resetButton.disabled = !roleCheckboxes.some(box => box.checked);
   resetStatus.textContent = '';
 });
-cancelReset.addEventListener('click', () => resetDialog.close());
+cancelReset.addEventListener('click', () => requestDialogClose(resetDialog));
 resetDialog.addEventListener('cancel', event => {
   if (cancelReset.disabled) event.preventDefault();
 });
@@ -822,7 +974,7 @@ const taskSortMenu = document.querySelector('#task-sort-menu'), taskSortOptions 
 const sortModes = [{value:'number-asc', label:'Number A–Z', description:'number ascending'}, {value:'number-desc', label:'Number Z–A', description:'number descending'}, {value:'date-desc', label:'Newest', description:'last agent activity, newest first'}, {value:'date-asc', label:'Oldest', description:'last agent activity, oldest first'}, {value:'dependency-asc', label:'Dependencies ↑', menuLabel:'Dependencies: prerequisites first', description:'prerequisites first'}, {value:'dependency-desc', label:'Dependencies ↓', menuLabel:'Dependencies: dependents first', description:'dependents first'}];
 let sortIndex = 0;
 async function taskRequest(url, options) {
-  const response = await fetch(url, options); const data = await response.json();
+  const response = await guiFetch(url, options); const data = await response.json();
   if (!response.ok) {
     const error = new Error(data.error || 'Request failed');
     error.httpStatus = response.status;
@@ -1059,6 +1211,7 @@ let busy = false, sending = false, stoppingChat = false, stopError = '', project
 let lastChatState = null;
 let activeCodexApproval = null, codexApprovalSubmitting = false;
 let renderedContentKey = null, renderedMessageSignatures = [], renderedTurns = [], renderedActivityKey = null;
+let messageRevision = 0;
 let fileSuggestionEntries = [], fileSuggestionIndex = -1, fileSuggestionRequest = 0;
 let fileSuggestionTimer = null, fileSuggestionContext = null, suppressFileSuggestionRefresh = false;
 let selectedDirectoryMention = null;
@@ -1168,7 +1321,7 @@ async function openProject(path) {
 async function showProject(path) {
   saveCurrentDraft();
   closeFileSuggestions();
-  renderedContentKey = null; renderedMessageSignatures = []; renderedTurns = []; renderedActivityKey = null;
+  renderedContentKey = null; renderedMessageSignatures = []; renderedTurns = []; renderedActivityKey = null; messageRevision = 0;
   chatMessages = []; loadedMessageStart = loadedMessageEnd = 0;
   chatMessagesLoaded = loadedOlderMessages = loadingOlderMessages = false;
   olderLoadError = ''; olderLoadArmed = true;
@@ -1447,7 +1600,10 @@ function formatMessageTimestamp(value) {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return '';
   const pad = part => String(part).padStart(2, '0');
-  return pad(date.getHours()) + ':' + pad(date.getMinutes());
+  const time = pad(date.getHours()) + ':' + pad(date.getMinutes());
+  const today = new Date();
+  if (date.getFullYear() === today.getFullYear() && date.getMonth() === today.getMonth() && date.getDate() === today.getDate()) return time;
+  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + time;
 }
 function syncQueuedMessages(indexes) {
   const queued = new Set(indexes || []);
@@ -1461,7 +1617,7 @@ function chatStateWithLoadedMessages(state) {
     total_messages: loadedMessageEnd, has_older_messages: loadedMessageStart > 0};
 }
 function messageSignature(message) {
-  return JSON.stringify([message.role, message.text, message.channel, message.queued, message.timestamp]);
+  return JSON.stringify([message.role, message.text, message.channel, message.queued, message.timestamp, message.activity_id, message.actions]);
 }
 function appendCodeCopyButtons(block) {
   for (const pre of block.querySelectorAll('pre')) {
@@ -1493,8 +1649,30 @@ function updateTurnTimestamp(turn, value) {
   turn.timeNode.dateTime = value;
   turn.timeNode.textContent = formatted;
 }
+function appendActionList(parent, message) {
+  if (!message.activity_id && !message.actions?.length) return;
+  const details = document.createElement('details'); details.className = 'message-actions';
+  details.dataset.activityId = message.activity_id || '';
+  const summary = document.createElement('summary'); summary.textContent = 'List of actions';
+  const list = document.createElement('ul');
+  if (!message.actions?.length) {
+    const empty = document.createElement('li'); empty.textContent = 'No actions recorded.'; list.append(empty);
+  }
+  for (const action of message.actions || []) {
+    const item = document.createElement('li');
+    item.append(document.createTextNode(action.label || action.kind));
+    if (['failed', 'declined'].includes(action.status)) item.append(document.createTextNode(' · ' + action.status));
+    if (action.exit_code != null && action.exit_code !== 0) item.append(document.createTextNode(' · exit ' + action.exit_code));
+    if (action.detail && action.detail !== action.label) {
+      const detail = document.createElement('code'); detail.textContent = action.detail;
+      item.append(document.createElement('br'), detail);
+    }
+    list.append(item);
+  }
+  details.append(summary, list); parent.append(details);
+}
 function createRenderedTurn(message) {
-  const turn = {role: message.role, channel: message.channel, blocks: [...message.blocks], queued: message.queued,
+  const turn = {role: message.role, channel: message.channel, activityId: message.activity_id, actions: [...(message.actions || [])], blocks: [...message.blocks], queued: message.queued,
     node: document.createElement('section'), text: document.createElement('div'), list: null, tools: document.createElement('div'), timeNode: null};
   turn.node.className = 'turn ' + turn.role;
   const heading = document.createElement('div'); heading.className = 'turn-heading';
@@ -1511,10 +1689,18 @@ function createRenderedTurn(message) {
     turn.text.append(turn.list);
   } else for (const content of turn.blocks) appendTextBlock(turn.text, content);
   turn.node.append(heading, turn.text);
+  appendActionList(turn.node, message);
   return turn;
 }
 function appendToRenderedTurn(turn, message) {
   turn.blocks.push(message.text);
+  if (message.actions?.length) {
+    turn.actions.push(...message.actions);
+    const previous = turn.node.querySelector('.message-actions'), open = previous?.open;
+    previous?.remove();
+    appendActionList(turn.node, {activity_id: turn.activityId, actions: turn.actions});
+    if (open) turn.node.querySelector('.message-actions').open = true;
+  }
   if (turn.role === 'system') {
     if (!turn.list) {
       turn.list = document.createElement('ul'); turn.list.className = 'workflow-message-list';
@@ -1527,19 +1713,28 @@ function appendToRenderedTurn(turn, message) {
     updateTurnTimestamp(turn, message.timestamp);
   }
 }
+function sameAgentTurn(role, activityId, message) {
+  if (['user', 'system', 'error'].includes(message.role) || role !== message.role) return false;
+  if (!activityId && !message.activity_id) return true;
+  return Boolean(activityId && message.activity_id &&
+    activityId.split(':')[0] === message.activity_id.split(':')[0]);
+}
 function groupedMessages(messages) {
   const turns = [];
   for (const message of messages) {
     const previous = turns[turns.length - 1];
     if (message.role === 'system' && previous && previous.role === 'system') previous.blocks.push(message.text);
-    else if (!['user', 'system', 'error'].includes(message.role) && previous && previous.role === message.role) {
+    else if (previous && sameAgentTurn(previous.role, previous.activity_id, message)) {
       previous.blocks.push(message.text);
       previous.timestamp = message.timestamp || previous.timestamp;
-    } else turns.push({role: message.role, channel: message.channel, blocks: [message.text], queued: message.queued, timestamp: message.timestamp});
+      previous.actions = [...(previous.actions || []), ...(message.actions || [])];
+    } else turns.push({role: message.role, channel: message.channel, blocks: [message.text], queued: message.queued,
+      timestamp: message.timestamp, activity_id: message.activity_id, actions: message.actions});
   }
   return turns;
 }
 function renderMessageList(state) {
+  const openActions = new Set([...messageList.querySelectorAll('.message-actions[open]')].map(item => item.dataset.activityId));
   messageList.replaceChildren(); renderedTurns = [];
   const visible = activeSearchQuery ? (searchResults || []) : visibleChatMessages(state.messages, selectedChatView);
   if (activeSearchQuery) {
@@ -1555,6 +1750,8 @@ function renderMessageList(state) {
   }
   for (const message of groupedMessages(visible)) {
     const turn = createRenderedTurn(message);
+    const actions = turn.node.querySelector('.message-actions');
+    if (actions && openActions.has(actions.dataset.activityId)) actions.open = true;
     renderedTurns.push(turn); messageList.append(turn.node);
   }
 }
@@ -1564,7 +1761,7 @@ function appendIncomingMessages(messages) {
   for (const message of visible) {
     const previous = renderedTurns[renderedTurns.length - 1];
     if (message.role === 'system' && previous?.role === 'system') appendToRenderedTurn(previous, message);
-    else if (!['user', 'system', 'error'].includes(message.role) && previous?.role === message.role) appendToRenderedTurn(previous, message);
+    else if (previous && sameAgentTurn(previous.role, previous.activityId, message)) appendToRenderedTurn(previous, message);
     else {
       const turn = createRenderedTurn({...message, blocks: [message.text]});
       renderedTurns.push(turn); messageList.append(turn.node);
@@ -1572,13 +1769,25 @@ function appendIncomingMessages(messages) {
   }
 }
 function renderActivities(state) {
-  const key = JSON.stringify([state.busy, state.workflow_running, state.role, selectedChatView]);
+  const key = JSON.stringify([state.busy, state.workflow_running, state.role, state.active_agents, selectedChatView]);
   if (key === renderedActivityKey) return;
   renderedActivityKey = key;
   activityList.replaceChildren();
   const activities = [];
-  if (state.busy && selectedChatView !== 'workflow') activities.push('Communicator is responding…');
-  if (state.workflow_running && selectedChatView !== 'conversation') activities.push(state.role ? state.role.replaceAll('_', ' ') + ' is working…' : 'Workflow is running…');
+  const agents = state.active_agents || [];
+  for (const agent of agents) {
+    const conversation = agent.role === 'communicator';
+    if ((conversation && selectedChatView === 'workflow') || (!conversation && selectedChatView === 'conversation')) continue;
+    const name = chatMessageLabel({role:agent.role});
+    activities.push(agent.mode === 'thinking' ? name + ' is thinking...' :
+      agent.mode === 'responding' ? name + (conversation ? ' is responding...' : ' is working...') :
+      agent.label ? name + ' · ' + agent.label :
+      conversation ? 'Communicator is responding...' : name + ' is working…');
+  }
+  if (state.busy && !agents.some(agent => agent.role === 'communicator') && selectedChatView !== 'workflow')
+    activities.push('Communicator is responding...');
+  if (state.workflow_running && !agents.some(agent => agent.role !== 'communicator') && selectedChatView !== 'conversation')
+    activities.push(state.role ? chatMessageLabel({role:state.role}) + ' is working…' : 'Workflow is running…');
   for (const label of activities) {
     const activity = document.createElement('div'); activity.className = 'activity'; activity.setAttribute('role', 'status');
     const spinner = document.createElement('span'); spinner.className = 'spinner'; spinner.setAttribute('aria-hidden', 'true');
@@ -1605,7 +1814,12 @@ function render(state) {
   }
   renderedContentKey = contentKey;
   renderedMessageSignatures = signatures;
+  for (const turn of renderedTurns) if (turn.timeNode) updateTurnTimestamp(turn, turn.timeNode.dateTime);
   renderActivities(state);
+  const activeCalls = new Set((state.active_agents || []).map(agent => agent.id));
+  for (const details of messageList.querySelectorAll('.message-actions')) {
+    details.hidden = activeCalls.has(details.dataset.activityId.split(':')[0]);
+  }
   if (follow) scroll.scrollTop = scroll.scrollHeight;
   busy = state.busy;
   independentRecipient.disabled = state.independent_reviewer_enabled === false;
@@ -1681,7 +1895,7 @@ function scheduleMessageSearch(delay = 1000) {
     if (lastChatState) render(lastChatState);
     const params = new URLSearchParams({q: query, view: selectedChatView});
     try {
-      const response = await fetch('/api/search-messages?' + params.toString());
+      const response = await guiFetch('/api/search-messages?' + params.toString());
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Search could not be completed.');
       if (request !== searchRequest) return;
@@ -1700,7 +1914,7 @@ async function loadOlderMessages() {
   olderLoadError = '';
   render(lastChatState || chatStateWithLoadedMessages({}));
   try {
-    const response = await fetch('/api/state?before=' + loadedMessageStart);
+    const response = await guiFetch('/api/state?before=' + loadedMessageStart);
     if (!response.ok) throw new Error('Could not load older messages. Scroll up to retry.');
     const data = await response.json();
     const previousHeight = scroll.scrollHeight;
@@ -1734,8 +1948,8 @@ async function refresh() {
   if (!projectOpen || refreshInFlight) return;
   refreshInFlight = true;
   try {
-    const query = chatMessagesLoaded ? '?after=' + loadedMessageEnd : '';
-    const response = await fetch('/api/state' + query); if (!response.ok) throw new Error();
+    const query = chatMessagesLoaded ? '?after=' + loadedMessageEnd + '&revision=' + messageRevision : '';
+    const response = await guiFetch('/api/state' + query); if (!response.ok) throw new Error();
     const data = await response.json();
     if (!chatMessagesLoaded) {
       chatMessages = data.messages;
@@ -1752,10 +1966,15 @@ async function refresh() {
         loadedMessageStart += trim;
       }
     }
+    for (const update of data.message_updates || []) {
+      const index = update.index - loadedMessageStart;
+      if (index >= 0 && index < chatMessages.length) chatMessages[index] = update.message;
+    }
+    messageRevision = data.message_revision || 0;
     syncQueuedMessages(data.queued_message_indexes);
     render(chatStateWithLoadedMessages(data));
   }
-  catch { status.textContent = 'Connection lost. Retrying…'; send.disabled = true; }
+  catch { status.textContent = 'Cannot connect to the server. Retrying…'; send.disabled = true; }
   finally { refreshInFlight = false; }
 }
 async function sendText(text) {
@@ -1763,7 +1982,7 @@ async function sendText(text) {
   if (!text.trim() || sending) return false;
   sending = true; send.disabled = true; status.textContent = 'Sending…';
   try {
-    const response = await fetch(command ? '/api/command' : '/api/messages', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Chat-Token': token}, body: JSON.stringify(command ? {command: text} : {message: text})});
+    const response = await guiFetch(command ? '/api/command' : '/api/messages', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Chat-Token': token}, body: JSON.stringify(command ? {command: text} : {message: text})});
     const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Could not send message.');
     await refresh(); return true;
   } catch (error) { status.textContent = error.message; return false; }

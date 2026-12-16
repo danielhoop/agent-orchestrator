@@ -14,6 +14,68 @@ class ChatViewControlsTests(unittest.TestCase):
         result = subprocess.run(['node', '-e', source], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_message_timestamp_uses_local_calendar_date(self):
+        start = HTML.index('function formatMessageTimestamp(')
+        end = HTML.index('function syncQueuedMessages(', start)
+        self.run_js(r'''
+const RealDate = Date;
+let now = new RealDate(2026, 0, 1, 0, 5);
+Date = class extends RealDate { constructor(...args) { super(...(args.length ? args : [now])); } };
+''' + HTML[start:end] + r'''
+if (formatMessageTimestamp(new RealDate(2026, 0, 1, 0, 1)) !== '00:01') throw Error('today');
+if (formatMessageTimestamp(new RealDate(2025, 11, 31, 23, 59)) !== '2025-12-31 23:59') throw Error('yesterday');
+if (formatMessageTimestamp(new RealDate(2024, 1, 3, 9, 7)) !== '2024-02-03 09:07') throw Error('older');
+if (formatMessageTimestamp('invalid') !== '') throw Error('invalid');
+now = new RealDate(2026, 0, 2, 0, 1);
+if (formatMessageTimestamp(new RealDate(2026, 0, 1, 0, 1)) !== '2026-01-01 00:01') throw Error('midnight');
+''')
+
+    def test_configuration_save_closes_only_after_success(self):
+        start = HTML.index("document.querySelector('#project-settings-form').addEventListener('submit'")
+        end = HTML.index('\n\nconst forceResetDialog', start)
+        self.run_js(r'''
+let submit, settingsEndpoint, readSettings, failure, posted;
+let settingsSaving = false, settingsSnapshot = {version:'v1'};
+const settingsSave = {}, settingsFields = {}, settingsClose = {}, settingsRefresh = {}, settingsStatus = {};
+const settingsDialog = {closed:false, close(){this.closed=true}};
+const document = {querySelector(){return {addEventListener(event, handler){submit=handler}}}};
+async function postSettings(endpoint, data) { posted = {endpoint, data}; if (failure) throw Error('Save failed'); }
+''' + HTML[start:end] + r'''
+(async () => {
+  for (const endpoint of ['/api/agent-intelligence', '/api/workflow-mode', '/api/project-settings']) {
+    settingsEndpoint = endpoint; readSettings = () => ({changes:{field:'value'}});
+    settingsSave.disabled = settingsDialog.closed = failure = false; posted = null;
+    await submit({preventDefault(){}});
+    if (!settingsDialog.closed || posted.endpoint !== endpoint || posted.data.version !== 'v1') throw Error('success: ' + endpoint);
+    settingsSave.disabled = settingsDialog.closed = false; failure = true;
+    await submit({preventDefault(){}});
+    if (settingsDialog.closed || settingsStatus.textContent !== 'Save failed' || settingsSave.disabled) throw Error('failure: ' + endpoint);
+  }
+  settingsEndpoint = '/api/project-settings'; readSettings = () => ({changes:{}});
+  settingsSave.disabled = settingsDialog.closed = false; posted = null;
+  await submit({preventDefault(){}});
+  if (!settingsDialog.closed || posted) throw Error('unchanged');
+  settingsSave.disabled = settingsDialog.closed = false;
+  readSettings = () => { throw Error('Invalid settings'); };
+  await submit({preventDefault(){}});
+  if (settingsDialog.closed || settingsStatus.textContent !== 'Invalid settings') throw Error('validation');
+})().catch(error => { console.error(error); process.exitCode=1; });
+''')
+
+    def test_activity_labels_distinguish_communicator_and_other_roles(self):
+        start = HTML.index('function renderActivities(state)')
+        end = HTML.index('function render(state)', start)
+        self.run_js(r'''
+let renderedActivityKey = null, selectedChatView = 'mixed';
+const activityList = {items:[], replaceChildren(){this.items=[]}, append(item){this.items.push(item)}};
+const document = {createElement(){return {setAttribute(){}, append(...items){this.items=items}}}, createTextNode(text){return text}};
+function chatMessageLabel(message){return {communicator:'Communicator', working_reviewer:'Reviewer'}[message.role] || message.role}
+''' + HTML[start:end] + r'''
+renderActivities({active_agents:[{role:'working_reviewer', mode:'responding'}, {role:'communicator', mode:'responding'}]});
+const labels = activityList.items.map(item => item.items[1]);
+if (labels.join('|') !== 'Reviewer is working...|Communicator is responding...') throw Error(labels);
+''')
+
     def test_views_keep_user_guidance_with_workflow(self):
         code = HTML[HTML.index('function visibleChatMessages('):HTML.index('function render(state)')]
         self.run_js(code + r'''

@@ -1,5 +1,6 @@
 {
   "auto_commit": false,
+  "allow_temporary_elevation": false,
   "roles": {
     "worker": {
       "model": "gpt-6-luna",

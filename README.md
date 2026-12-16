@@ -110,7 +110,7 @@ When running or scanning the queue, the runner saves resolved paths in the selec
 
 The orchestrator reads `agent_orchestrator_global_config.json` beside its own script for global defaults. A project setting takes precedence. If either setting is absent, the independent reviewer defaults to `workspace-write`, which permits test fixtures and also permits project writes. Its review instructions still prohibit modifying implementation files. Set `independent_reviewer_sandbox` to `read-only` for stricter filesystem isolation. The coordinator uses `workspace-write` so its MCP tools can update tasks and history; its instructions prohibit editing implementation files, but the sandbox permits writes in the project workspace and the configured task and history directories. Existing sessions receive the selected sandbox setting when resumed.
 
-Open **Config…** in the three-dot menu to edit project execution, review limits, session, path, and tool settings. Automatic commit, tasks-per-session, and Codex Git-check settings can change during active work. Automatic commit changes take effect immediately, including for the current task. For a task without a clean start, the runner can record a clean working-tree checkpoint when automatic commits are enabled or the task resumes. Wait for chat to finish and pause active work before saving other settings, then restart the orchestrator to apply them. Path changes do not move existing data. Agent intelligence, workflow mode, and instructions have their own menu entries. Some changes to an unfinished task’s configuration require restoring its original settings before it can resume.
+Open **Config…** in the three-dot menu to edit project execution, review limits, session, path, and tool settings. Automatic commit, tasks-per-session, Codex Git-check, and temporary elevation settings can change during active work. Automatic commit changes take effect immediately, including for the current task. For a task without a clean start, the runner can record a clean working-tree checkpoint when automatic commits are enabled or the task resumes. Wait for chat to finish and pause active work before saving other settings, then restart the orchestrator to apply them. Path changes do not move existing data. Agent intelligence, workflow mode, and instructions have their own menu entries. Some changes to an unfinished task’s configuration require restoring its original settings before it can resume.
 
 Use the supplied `agent_orch_config.json` as a starting point. Its fields are:
 
@@ -193,6 +193,12 @@ The coordinator can call `set_dependencies` with `task`, `depends`, and `reason`
 The runner applies the recorded MCP decision. Workers and reviewers report their status and findings in their Codex CLI responses.
 
 An agent can request a decision; blocked responses and exhausted review limits also trigger a coordinator checkpoint. One continuation is allowed per task before a further checkpoint stops for user input. The coordinator can resume another task, leaving the original stopped for review. Pending switches survive restarts; circular or nested switches stop for inspection.
+
+### Temporary full access for workflow roles
+
+If a worker, working reviewer, or independent reviewer command fails because it needs access beyond the role's normal sandbox, that role can return `UPGRADE` with the exact operation, command, failure, and reason full access is needed. The coordinator must choose `UPGRADE_APPROVED` or `UPGRADE_DECLINED`. Approval resumes the requesting role once with Codex `--yolo`; it should perform only the approved operation and return `DOWNGRADE` when done. The orchestrator then resumes that role with its normal sandbox. A decline must explain why and give a concrete alternative; the role tries that approach without elevated access and reports `BLOCKED` if it cannot proceed.
+
+Temporary full-access escalation is disabled by default. If a role requests `UPGRADE` while it is disabled, the orchestrator declines automatically and stops the task. Enable **Allow temporary full-access escalation** in **Config… → Execution**, then run `/resume` to continue.
 
 The runner preserves `sort_key` values across scans and uses task IDs to break ties. Initial keys are spaced by 1000. Duplicate task IDs are rejected.
 

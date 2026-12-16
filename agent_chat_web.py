@@ -15,12 +15,13 @@ import subprocess
 import sys
 import threading
 import webbrowser
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import agent_orchestrator as runner
 from internal.communicator_tools import validate_handoff
+from internal.codex_models import list_codex_models
 from internal.task_setup import create_task_plan
 
 
@@ -57,9 +58,44 @@ PROJECT_FILE_SEARCH_LIMIT = 50
 PROJECT_FILE_INDEX_TTL = 60.0
 
 
+class AgentIntelligenceValidationCache:
+    """Share successful probes and concurrent requests for the same Codex command."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.validated = set()
+        self.in_progress = {}
+
+    def validate(self, command, pair, speed='normal'):
+        key = (tuple(command), pair, speed)
+        with self.lock:
+            if key in self.validated:
+                return
+            future = self.in_progress.get(key)
+            owner = future is None
+            if owner:
+                future = self.in_progress[key] = Future()
+        if not owner:
+            return future.result()
+        try:
+            if speed == 'normal':
+                runner.check_agent_intelligence(command, *pair)
+            else:
+                runner.check_agent_intelligence(command, *pair, speed=speed)
+        except BaseException as exc:
+            with self.lock:
+                del self.in_progress[key]
+                future.set_exception(exc)
+            raise
+        else:
+            with self.lock:
+                self.validated.add(key)
+                del self.in_progress[key]
+                future.set_result(None)
+
+
 class ChatService:
     """Persist chat turns and serialize calls to the Communicator session."""
-    def __init__(self, args, config, invoke=None):
+    def __init__(self, args, config, invoke=None, intelligence_cache=None):
         self.args = args
         self.config = config
         base = Path(config['orch_history_dir']) / runner.directory_hash(Path(config['task_dir']).resolve(), Path(config['orch_history_dir']))
@@ -69,6 +105,9 @@ class ChatService:
         self.communicator_session = base / 'communicator-session.json'
         self.call_history = chat_root / 'communicator-calls'
         self.lock = threading.RLock()
+        self.intelligence_cache = intelligence_cache or AgentIntelligenceValidationCache()
+        self.model_catalog = None
+        self.model_refresh_lock = threading.Lock()
         self.file_index_lock = threading.Lock()
         self.file_index_entries = None
         self.file_index_updated = 0.0
@@ -83,6 +122,10 @@ class ChatService:
         self.workflow_starting = False
         self.control = runner.create_console_control(args, config)
         self.control.event_sink = self._workflow_event
+        self.control.activity_sink = self._agent_activity
+        self.active_agents = {}
+        self.message_revision = 0
+        self.message_revisions = {}
         self.progress = []
         self.messages = json.loads(self.history.read_text(encoding='utf-8')) if self.history.exists() else []
         if self.messages and self.messages[-1]['role'] == 'user':
@@ -99,7 +142,7 @@ class ChatService:
     def _message_timestamp():
         return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
-    def state(self, *, before=None, after=None):
+    def state(self, *, before=None, after=None, revision=None):
         with self.lock:
             running = self.workflow_starting or bool(self.control.running and self.control.running.is_alive())
             coordinator = self.control.coordinator_process
@@ -127,7 +170,15 @@ class ChatService:
                                                                                         'kind': m['approval_request']['kind']}
                                                                                        for m in reversed(self.messages)
                                                                                        if m.get('approval_request', {}).get('status') == 'pending'), None)
+            try:
+                revision = int(revision) if revision is not None else self.message_revision
+            except (TypeError, ValueError):
+                raise ValueError('Invalid message revision.') from None
+            updates = [{'index': index, 'message': dict(self.messages[index])}
+                       for index, changed in self.message_revisions.items() if changed > revision]
             return {'messages': [dict(m) for m in messages],
+                    'message_revision': self.message_revision, 'message_updates': updates,
+                    'active_agents': [dict(agent, id=key) for key, agent in self.active_agents.items()],
                     'message_start': start, 'total_messages': total_messages,
                     'has_older_messages': start > 0,
                     'queued_message_indexes': [index for index, message in enumerate(self.messages) if message.get('queued')],
@@ -504,8 +555,18 @@ class ChatService:
     def agent_intelligence(self):
         path, data, version = self._project_config_snapshot()
         return {'path': str(path), 'version': version, 'communicator_inherits': 'communicator' not in data['roles'],
-                'roles': {role: {key: runner.role_settings(data, role)[key] for key in runner.AGENT_INTELLIGENCE_KEYS}
+                'backend': 'codex', 'choices': self.model_catalog,
+                'roles': {role: {**{key: runner.role_settings(data, role)[key] for key in runner.AGENT_INTELLIGENCE_KEYS},
+                                 'speed': runner.role_settings(data, role).get('speed', 'normal')}
                           for role in runner.AGENT_ROLES}}
+
+    def refresh_agent_intelligence_choices(self, backend):
+        if backend != 'codex':
+            raise ValueError('Select a supported backend.')
+        with self.model_refresh_lock:
+            command = runner.executable_command(self.args.codex)
+            self.model_catalog = list_codex_models(command, self.config['project_dir'])
+        return self.agent_intelligence()
 
     def save_agent_intelligence(self, changes, version):
         if not isinstance(changes, dict) or changes.keys() - set(runner.AGENT_ROLES):
@@ -515,37 +576,62 @@ class ChatService:
             raise RuntimeError('Project configuration changed on disk. Reopen Agent intelligence before saving.')
         requested = {}
         for role, settings in changes.items():
-            if not isinstance(settings, dict) or settings.keys() != set(runner.AGENT_INTELLIGENCE_KEYS):
+            if (not isinstance(settings, dict) or
+                    set(settings) not in (set(runner.AGENT_INTELLIGENCE_KEYS), {*runner.AGENT_INTELLIGENCE_KEYS, 'speed'})):
                 raise ValueError(f'{role}: enter both model and reasoning effort.')
             pair = tuple(settings[key] for key in runner.AGENT_INTELLIGENCE_KEYS)
             if any(not isinstance(value, str) or not value or len(value) > 200 or
                    any(char.isspace() or not char.isprintable() for char in value) for value in pair):
                 raise ValueError(f'{role}: model and reasoning effort must be nonempty values without spaces.')
-            if any(settings[key] != runner.role_settings(data, role).get(key) for key in runner.AGENT_INTELLIGENCE_KEYS):
-                requested.setdefault(pair, []).append(role)
-        if not requested:
-            return self.agent_intelligence()
+            if 'speed' in settings and settings['speed'] not in runner.AGENT_SPEEDS:
+                raise ValueError(f'{role}: speed must be normal or fast.')
+            current_settings = runner.role_settings(data, role)
+            if any(value != current_settings.get(key, 'normal' if key == 'speed' else None)
+                   for key, value in settings.items()):
+                requested[role] = settings
+
+        proposed = copy.deepcopy(data)
+        for role, settings in requested.items():
+            proposed['roles'].setdefault(role, {}).update(settings)
+        pairs = {}
+        for role in runner.AGENT_ROLES:
+            settings = runner.role_settings(proposed, role)
+            pair = tuple(settings.get(key) for key in runner.AGENT_INTELLIGENCE_KEYS)
+            if any(not isinstance(value, str) or not value or len(value) > 200 or
+                   any(char.isspace() or not char.isprintable() for char in value) for value in pair):
+                raise ValueError(f'{role}: model and reasoning effort must be nonempty values without spaces.')
+            speed = settings.get('speed', 'normal')
+            if speed not in runner.AGENT_SPEEDS:
+                raise ValueError(f'{role}: speed must be normal or fast.')
+            if speed == 'fast' and self.model_catalog:
+                choice = next((item for item in self.model_catalog if item['model'] == pair[0]), None)
+                if choice and choice.get('fast_available') is False:
+                    raise ValueError(f'{role}: Fast mode is unavailable for {pair[0]}.')
+            pairs.setdefault((pair, speed), []).append(role)
 
         command = runner.executable_command(self.args.codex)
         errors = []
         with ThreadPoolExecutor(max_workers=3) as pool:
-            checks = {pair: pool.submit(runner.check_agent_intelligence, command, *pair) for pair in requested}
-            for pair, roles in requested.items():
+            checks = {(pair, speed): pool.submit(self.intelligence_cache.validate, command, pair, speed)
+                      for pair, speed in pairs}
+            for (pair, speed), roles in pairs.items():
                 try:
-                    checks[pair].result()
+                    checks[pair, speed].result()
                 except (OSError, ValueError) as exc:
                     labels = ', '.join(role.replace('_', ' ').title() for role in roles)
-                    errors.append(f'{labels} ({pair[0]} / {pair[1]}): {exc}')
+                    speed_label = ' / fast' if speed == 'fast' else ''
+                    errors.append(f'{labels} ({pair[0]} / {pair[1]}{speed_label}): {exc}')
         if errors:
             raise AgentIntelligenceValidationError(errors)
+        if not requested:
+            return self.agent_intelligence()
 
         with runner.project_config_lock:
             _, latest, latest_version = self._project_config_snapshot()
             if latest_version != current:
                 raise RuntimeError('Project configuration changed during validation. Reopen Agent intelligence before saving.')
-            for (model, effort), roles in requested.items():
-                for role in roles:
-                    latest['roles'].setdefault(role, {}).update(model=model, reasoning_effort=effort)
+            for role, settings in requested.items():
+                latest['roles'].setdefault(role, {}).update(settings)
             runner.save(path, latest)
             self.config['roles'] = latest['roles']
             return self.agent_intelligence()
@@ -557,9 +643,11 @@ class ChatService:
                 'independent_reviewer_enabled': runner.independent_reviewer_enabled(data),
                 'auto_decide': data.get('auto_decide', False),
                 'initial_rework_by': data['initial_rework_by'],
-                'max_worker_handoffs': data.get('max_worker_handoffs', data['max_worker_loops'])}
+                'max_worker_handoffs': data.get('max_worker_handoffs', data['max_worker_loops']),
+                'max_worker_loops': data['max_worker_loops'],
+                'max_reviewer_loops': data['max_reviewer_loops']}
 
-    def save_workflow_mode(self, mode, version, independent_reviewer_enabled=None, initial_rework_by=None, max_worker_handoffs=None, auto_decide=None):
+    def save_workflow_mode(self, mode, version, independent_reviewer_enabled=None, initial_rework_by=None, max_worker_handoffs=None, auto_decide=None, max_worker_loops=None, max_reviewer_loops=None):
         if not isinstance(mode, str) or mode not in runner.WORKFLOW_MODES:
             raise ValueError('Select a valid workflow mode.')
         if independent_reviewer_enabled is not None and type(independent_reviewer_enabled) is not bool:
@@ -570,6 +658,10 @@ class ChatService:
             raise ValueError('Select a valid review fix strategy.')
         if max_worker_handoffs is not None and (type(max_worker_handoffs) is not int or max_worker_handoffs < 0):
             raise ValueError('Maximum worker handoffs must be a nonnegative whole number.')
+        if max_worker_loops is not None and (type(max_worker_loops) is not int or max_worker_loops < 0):
+            raise ValueError('Maximum unfinished-work continuations and reviewer correction cycles must be a nonnegative whole number.')
+        if max_reviewer_loops is not None and (type(max_reviewer_loops) is not int or max_reviewer_loops < 0):
+            raise ValueError('Maximum independent-review correction cycles must be a nonnegative whole number.')
         with runner.project_config_lock:
             path, data, current = self._project_config_snapshot()
             if version != current:
@@ -587,6 +679,10 @@ class ChatService:
             if (max_worker_handoffs is not None and
                     max_worker_handoffs != data.get('max_worker_handoffs', data['max_worker_loops'])):
                 changes['max_worker_handoffs'] = max_worker_handoffs
+            if max_worker_loops is not None and max_worker_loops != data['max_worker_loops']:
+                changes['max_worker_loops'] = max_worker_loops
+            if max_reviewer_loops is not None and max_reviewer_loops != data['max_reviewer_loops']:
+                changes['max_reviewer_loops'] = max_reviewer_loops
             if changes:
                 data.update(changes)
                 runner.save(path, data)
@@ -597,11 +693,13 @@ class ChatService:
                      'agent_prompts_file', 'review_python', 'portable_config', 'auto_commit',
                      'schedule', 'independent_reviewer_sandbox', 'max_worker_loops',
                      'max_reviewer_loops', 'tasks_per_session', 'task_group_sessions', 'task_group_sessions_enabled',
-                     'tool_commands', 'tool_commands_by_platform', 'codex_skip_git_repo_check')
+                     'tool_commands', 'tool_commands_by_platform', 'codex_skip_git_repo_check',
+                     'allow_temporary_elevation')
 
     def project_settings(self):
         path, data, version = self._project_config_snapshot()
         values = {key: data.get(key) for key in self.CONFIG_FIELDS}
+        values['allow_temporary_elevation'] = data.get('allow_temporary_elevation', False)
         values['task_group_sessions_enabled'] = runner.task_group_sessions_enabled(data)
         return {'path': str(path), 'version': version,
                 'values': values,
@@ -617,7 +715,8 @@ class ChatService:
         if not isinstance(changes, dict) or changes.keys() - set(self.CONFIG_FIELDS):
             raise ValueError('Invalid configuration fields.')
         with self.control.lock, self.lock:
-            live_fields = {'auto_commit', 'tasks_per_session', 'codex_skip_git_repo_check'}
+            live_fields = {'auto_commit', 'tasks_per_session', 'codex_skip_git_repo_check',
+                           'allow_temporary_elevation'}
             if set(changes) - live_fields and (self.busy or self.workflow_starting or (self.control.running and self.control.running.is_alive())):
                 raise RuntimeError('Wait for chat or pause the workflow before saving these configuration changes.')
             with runner.project_config_lock:
@@ -662,6 +761,8 @@ class ChatService:
                         self.config['tasks_per_session'] = updated['tasks_per_session']
                     if 'codex_skip_git_repo_check' in changes:
                         self.config['codex_skip_git_repo_check'] = bool(updated.get('codex_skip_git_repo_check', False))
+                    if 'allow_temporary_elevation' in changes:
+                        self.config['allow_temporary_elevation'] = bool(updated.get('allow_temporary_elevation', False))
                     if set(changes) - live_fields:
                         self.restart_required = True
                 return self.project_settings()
@@ -746,7 +847,7 @@ class ChatService:
                 self._workflow_event('system', f'Sessions reset for {labels}. Their next calls start fresh.')
             return {'reset': len(updates), 'roles': sorted(reset)}
 
-    def _workflow_event(self, role, text, channel=None, approval_request=None):
+    def _workflow_event(self, role, text, channel=None, approval_request=None, activity_id=None, actions=None):
         if not text:
             return
         with self.lock:
@@ -755,8 +856,33 @@ class ChatService:
                 message['channel'] = channel
             if approval_request:
                 message['approval_request'] = approval_request
+            if activity_id:
+                message['activity_id'] = activity_id
+                message['actions'] = actions or []
             self.messages.append(message)
             self._save()
+            return len(self.messages) - 1
+
+    def _agent_activity(self, role, identifier, event, **data):
+        with self.lock:
+            if event == 'started':
+                self.active_agents[identifier] = {'role': role, 'mode': 'working', 'label': ''}
+            elif event == 'activity' and identifier in self.active_agents:
+                self.active_agents[identifier].update(mode=data['mode'], label=data.get('label', ''))
+            elif event == 'message':
+                index = self._workflow_event(role, data['text'], activity_id=data['message_id'], actions=data['actions'])
+                if index is not None:
+                    self.active_agents.setdefault(identifier, {'role': role})['message_index'] = index
+                if data.get('chat') and role == 'communicator':
+                    self.progress.append(data['text'])
+            elif event == 'finished':
+                agent = self.active_agents.pop(identifier, {})
+                index = agent.get('message_index')
+                if index is not None and self.messages[index].get('actions', []) != data['actions']:
+                    self.messages[index]['actions'] = data['actions']
+                    self.message_revision += 1
+                    self.message_revisions[index] = self.message_revision
+                    self._save()
 
     def command(self, command):
         if not isinstance(command, str) or not command.strip() or len(command) > 100000:
@@ -968,6 +1094,7 @@ class ChatService:
                         tool_commands=config.get('tool_commands', {}),
                         codex_skip_git_repo_check=config.get('codex_skip_git_repo_check', False),
                         project_config_path=getattr(self.args, 'config_path', None),
+                        activity_sink=self._agent_activity,
                         chat_cancel_event=self.chat_cancel, chat_process_started=self._chat_process_started)
         prompt = runner.chat_prompt(config, role, text)
         with tempfile.TemporaryDirectory(prefix='orchestrator-communicator-') as directory:
@@ -1102,6 +1229,7 @@ class LocalServer(ThreadingHTTPServer):
     def __init__(self, address, service):
         super().__init__(address, Handler)
         self.service = service
+        self.intelligence_cache = service.intelligence_cache
         self.open_current_on_start = bool(getattr(service.args, 'project_dir', None))
         self.project_lock = threading.RLock()
         self.registry = None
@@ -1130,7 +1258,7 @@ class LocalServer(ThreadingHTTPServer):
                 lock = runner.runner_lock(config)
                 lock.__enter__()
                 try:
-                    service = ChatService(args, config)
+                    service = ChatService(args, config, intelligence_cache=self.intelligence_cache)
                 except BaseException:
                     lock.__exit__(None, None, None)
                     raise
@@ -1233,7 +1361,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 before = query.get('before', [None])[0]
                 after = query.get('after', [None])[0]
-                self._json(200, self.server.service.state(before=before, after=after))
+                self._json(200, self.server.service.state(before=before, after=after,
+                                                         revision=query.get('revision', [None])[0]))
             except ValueError as exc:
                 self._json(400, {'error': str(exc)})
         else:
@@ -1244,6 +1373,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {'error': 'Request rejected.'})
             return
         if self.path not in ('/api/messages', '/api/command', '/api/task', '/api/findings', '/api/reset-role',
+                             '/api/agent-intelligence/choices',
                              '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode', '/api/open-project', '/api/choose-project-directory', '/api/remove-project', '/api/project-settings', '/api/stop-chat', '/api/stop-coordinator', '/api/stop-role', '/api/pause-after-role', '/api/resume-chat-queue', '/api/resolve-codex-approval'):
             self._json(404, {'error': 'Not found.'})
             return
@@ -1304,10 +1434,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/api/workflow-mode':
                 self._json(200, self.server.service.save_workflow_mode(
                     data.get('mode'), data.get('version'), data.get('independent_reviewer_enabled'),
-                    data.get('initial_rework_by'), data.get('max_worker_handoffs'), data.get('auto_decide')))
+                    data.get('initial_rework_by'), data.get('max_worker_handoffs'), data.get('auto_decide'),
+                    data.get('max_worker_loops'), data.get('max_reviewer_loops')))
                 return
             if self.path == '/api/agent-intelligence':
                 self._json(200, self.server.service.save_agent_intelligence(data.get('changes'), data.get('version')))
+                return
+            if self.path == '/api/agent-intelligence/choices':
+                self._json(200, self.server.service.refresh_agent_intelligence_choices(data.get('backend')))
                 return
             if self.path == '/api/agent-prompts':
                 self._json(200, self.server.service.save_agent_prompts(data.get('changes'), data.get('version')))
