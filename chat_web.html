@@ -77,6 +77,12 @@ textarea::placeholder { color: var(--soft); }
 .recipient-line { display: flex; flex: 1; min-width: 0; align-items: center; flex-wrap: wrap; gap: 8px; }
 .recipient-line label { margin-left: auto; font-size: 12px; color: var(--muted); }
 .recipient-line select { max-width: 170px; padding: 5px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.remaining-credits-wrap { position: relative; display: inline-flex; }
+#remaining-credits-trigger { padding: 0; color: var(--link); background: transparent; border: 0; font-size: 12px; font-weight: 400; text-decoration: underline; text-underline-offset: 2px; }
+#remaining-credits-popup { position: absolute; z-index: 12; left: 0; bottom: calc(100% + 10px); width: max-content; min-width: 220px; padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 30px #0004; font-size: 13px; }
+#remaining-credits-popup[hidden] { display: none; }
+.remaining-credit-row { display: block; font-variant-numeric: tabular-nums; }
+.remaining-credit-row + .remaining-credit-row { margin-top: 8px; }
 .composer-buttons { display: flex; align-items: center; gap: 5px; }
 #pause-role, #stop-role { width: 36px; height: 36px; padding: 0; border-radius: 50%; font-size: 18px; }
 #pause-role { display: inline-grid; place-items: center; }
@@ -123,6 +129,7 @@ button:disabled { opacity: .5; cursor: default; }
 #open-overview:hover { background: var(--icon-hover); }
 .menu summary::-webkit-details-marker { display: none; }
 .menu-panel { position: absolute; right: 0; top: calc(100% + 8px); width: min(390px, calc(100vw - 32px)); z-index: 2; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 30px #0003; padding: 14px; font-size: 13px; }
+.actions-menu .menu-panel { max-height: calc(100dvh - 80px); overflow-y: auto; }
 .project-menu .menu-panel { width: min(230px, calc(100vw - 32px)); display: grid; gap: 4px; }
 .project-menu .menu-panel button { text-align: left; color: var(--text); background: transparent; padding: 9px 10px; }
 .project-menu .menu-panel button:hover { background: var(--icon-hover); }
@@ -252,9 +259,9 @@ dialog::backdrop { background: #0009; }
 </style>
 </head>
 <body>
-<header><div><div class="chat-title"><h1>Agent orchestrator</h1><details id="chat-view-menu" hidden><summary aria-label="Message view: All messages"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg><span>All messages</span></summary><div id="chat-view-options"><button type="button" data-chat-view="mixed">All messages</button><button type="button" data-chat-view="workflow">Orchestrator messages</button><button type="button" data-chat-view="conversation">Communicator messages</button></div></details><label id="message-search-wrap" class="message-search" hidden><span class="sr-only">Search messages</span><input id="message-search" type="search" maxlength="200" placeholder="Search messages…" autocomplete="off"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"></circle><path d="m16 16 4.2 4.2"></path></svg></label></div><p id="project-label">Projects</p></div><div class="header-actions"><button type="button" id="open-tasks">Tasks</button><details class="menu actions-menu"><summary>Actions</summary><div class="menu-panel"><div class="menu-buttons"><button type="button" data-command="/resume">Resume work</button><button type="button" data-command="/catchup">Catch up</button><button type="button" data-command="/pause">Pause</button><button type="button" data-command="/pause after task">Pause after task</button><button type="button" data-command="/status">Status</button></div><p>Double-click a command to insert a template; use Tab to move between fields.</p><p data-template="catchup" tabindex="0" role="button"><code>/catchup #028</code> · verify implemented tasks through a queue boundary</p><p data-template="resume" tabindex="0" role="button"><code>/resume</code> · resume stopped work or continue the queue</p><p data-template="resume-role" tabindex="0" role="button"><code>/resume @reviewer #008</code> · resume a task with a role</p><p data-template="start" tabindex="0" role="button"><code>/start @worker #008 instructions</code> · start a role with guidance</p><p data-template="pause-task" tabindex="0" role="button"><code>/pause #008</code> · pause after the selected task finishes</p><p data-template="message" tabindex="0" role="button"><code>/message @reviewer text</code> · queue guidance for a role</p><p data-template="messages" tabindex="0" role="button"><code>/messages</code> · inspect queued guidance</p><p data-template="resetlimit" tabindex="0" role="button"><code>/resetlimit 008</code> · reset review limits for a stopped task</p><p data-template="resetlimit-latest" tabindex="0" role="button"><code>/resetlimit latest</code> · reset the most recently worked-on task’s limits</p><p data-template="delete" tabindex="0" role="button"><code>/delete ID</code> · remove queued guidance</p><p data-template="edit" tabindex="0" role="button"><code>/edit ID text</code> · change queued guidance</p><p>Roles: worker, reviewer, independent_reviewer, coordinator.</p></div></details><details class="menu project-menu"><summary aria-label="Project menu" title="Project menu"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></summary><div class="menu-panel"><button type="button" id="open-overview">Projects</button><button type="button" id="open-prompts">Agent instructions…</button><button type="button" id="open-agent-intelligence">Agent intelligence…</button><button type="button" id="open-workflow-mode">Workflow mode…</button><button type="button" id="open-config">Config…</button><button type="button" id="open-reset">Reset roles…</button><button type="button" id="open-history">History…</button></div></details></div><button id="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"><svg id="moon-icon" aria-hidden="true" viewBox="0 0 24 24" hidden><path d="M20.5 14.1A8.5 8.5 0 0 1 9.9 3.5 8.5 8.5 0 1 0 20.5 14.1Z"/></svg><svg id="sun-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg></button></header>
+<header><div><div class="chat-title"><h1>Agent orchestrator</h1><details id="chat-view-menu" hidden><summary aria-label="Message view: All messages"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg><span>All messages</span></summary><div id="chat-view-options"><button type="button" data-chat-view="mixed">All messages</button><button type="button" data-chat-view="workflow">Orchestrator messages</button><button type="button" data-chat-view="conversation">Communicator messages</button></div></details><label id="message-search-wrap" class="message-search" hidden><span class="sr-only">Search messages</span><input id="message-search" type="search" maxlength="200" placeholder="Search messages…" autocomplete="off"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"></circle><path d="m16 16 4.2 4.2"></path></svg></label></div><p id="project-label">Projects</p></div><div class="header-actions"><button type="button" id="open-tasks">Tasks</button><details class="menu actions-menu"><summary>Actions</summary><div class="menu-panel"><div class="menu-buttons"><button type="button" data-command="/resume">Resume work</button><button type="button" data-command="/approve">Approve next UPGRADE</button><button type="button" data-command="/catchup">Catch up</button><button type="button" data-command="/pause">Pause</button><button type="button" data-command="/pause after task">Pause after task</button><button type="button" data-command="/stop">Stop</button><button type="button" data-command="/status">Status</button></div><p>Double-click a command to insert a template; use Tab to move between fields.</p><p data-template="chat" tabindex="0" role="button"><code>/chat @ROLE message</code> - start an immediate chat with an inactive role</p><p data-template="approve" tabindex="0" role="button"><code>/approve [@worker|@reviewer|@working_reviewer|@independent_reviewer]</code> - approve one matching role invocation; approval expires if it does not request UPGRADE</p><p data-template="catchup" tabindex="0" role="button"><code>/catchup [#TASK]</code> - verify implemented tasks through an optional queue boundary</p><p data-template="delete" tabindex="0" role="button"><code>/delete ID</code> - delete a queued message</p><p data-template="edit" tabindex="0" role="button"><code>/edit ID text</code> - replace a queued message</p><p data-template="message" tabindex="0" role="button"><code>/message [@ROLE] text</code> - queue guidance for an active, specified, or next role</p><p data-template="message-at" tabindex="0" role="button"><code>/message@ROLE text</code> - queue guidance for a specified role</p><p data-template="messages" tabindex="0" role="button"><code>/messages</code> or <code>/messagequeue</code> - list queued messages and delivery status</p><p data-template="pause-task" tabindex="0" role="button"><code>/pause [#TASK]</code> - pause after the current call or selected task</p><p data-template="pause-after-task" tabindex="0" role="button"><code>/pause after task</code> - finish the current task, then pause</p><p data-template="resetlimit" tabindex="0" role="button"><code>/resetlimit [TASK|latest|recent]</code> - reset review limits for a stopped task</p><p data-template="resume" tabindex="0" role="button"><code>/resume</code> or <code>/resume next</code> - recover work or continue the queue</p><p data-template="resume-role" tabindex="0" role="button"><code>/resume @ROLE [#TASK] [guidance]</code> - resume a task with a role</p><p data-template="start" tabindex="0" role="button"><code>/start @ROLE [#TASK] [guidance]</code> - start a task with a role</p><p data-template="status" tabindex="0" role="button"><code>/status</code> - show the current task and role</p><p data-template="stop" tabindex="0" role="button"><code>/stop</code> - pause after the current call</p><p>Roles: worker, working_reviewer, independent_reviewer, coordinator, decision_maker. The message and start/resume commands also accept reviewer as an alias. The independent reviewer is available only when enabled in Workflow mode. Put each command on a new line to batch commands.</p></div></details><details class="menu project-menu"><summary aria-label="Project menu" title="Project menu"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></summary><div class="menu-panel"><button type="button" id="open-overview">Projects</button><button type="button" id="open-prompts">Agent instructions…</button><button type="button" id="open-agent-intelligence">Agent intelligence…</button><button type="button" id="open-workflow-mode">Workflow mode…</button><button type="button" id="open-config">Config…</button><button type="button" id="open-reset">Reset roles…</button><button type="button" id="open-history">History…</button></div></details></div><button id="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"><svg id="moon-icon" aria-hidden="true" viewBox="0 0 24 24" hidden><path d="M20.5 14.1A8.5 8.5 0 0 1 9.9 3.5 8.5 8.5 0 1 0 20.5 14.1Z"/></svg><svg id="sun-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg></button></header>
 <main id="scroll"><section id="overview"><h2>Projects</h2><p class="task-meta">Choose a project to continue, or enter a directory to open another.</p><form id="project-form"><div class="project-path-wrap"><input id="project-path" aria-label="Project directory" placeholder="Project directory" required><button type="button" id="choose-project-directory" aria-label="Browse for project directory" title="Browse for project directory">···</button></div><button type="submit">Open project</button></form><p id="overview-status" role="status"></p><div id="project-list"></div></section><div id="older-status" role="status" hidden></div><div id="history" hidden aria-live="polite"><div id="chat-message-list" class="chat-message-list"><p class="empty">Start a conversation with the Communicator.</p></div><div id="chat-activities" class="chat-activity-list"></div></div></main>
-<footer hidden><form id="form"><div class="message-editor"><div id="file-suggestions" role="listbox" aria-label="Project files" hidden></div><textarea id="message" aria-label="Message to Communicator" placeholder="Write a message to Communicator…" maxlength="100000" aria-autocomplete="list" aria-expanded="false" aria-controls="file-suggestions"></textarea></div><div class="actions"><div class="recipient-line"><span id="status">Enter to send · Shift+Enter for a new line</span><label for="recipient">Recipient</label><select id="recipient"><option value="communicator">Communicator</option><option value="worker">Worker</option><option value="working_reviewer">Reviewer</option><option value="independent_reviewer">Independent reviewer</option><option value="coordinator">Coordinator</option><option value="decision_maker">Decision maker</option></select></div><div class="composer-buttons"><button id="resume-chat-queue" type="button" hidden>Resume queued</button><button id="pause-role" type="button" aria-label="Pause after role" title="Pause after role" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button><button id="stop-role" type="button" aria-label="Interrupt role" title="Interrupt role" hidden>■</button><button id="stop-chat" type="button" aria-label="Interrupt response" title="Interrupt response" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg></button><button id="send" type="submit" aria-label="Send message" title="Send message"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div></div></form></footer>
+<footer hidden><form id="form"><div class="message-editor"><div id="file-suggestions" role="listbox" aria-label="Project files" hidden></div><textarea id="message" aria-label="Message to Communicator" placeholder="Write a message to Communicator…" maxlength="100000" aria-autocomplete="list" aria-expanded="false" aria-controls="file-suggestions"></textarea></div><div class="actions"><div class="recipient-line"><span id="status">Enter to send · Shift+Enter for a new line</span><span class="remaining-credits-wrap"><button type="button" id="remaining-credits-trigger" aria-expanded="false" aria-controls="remaining-credits-popup">Credits/Limits</button><span id="remaining-credits-popup" role="status" hidden><span class="remaining-credit-row" id="five-hour-remaining">5 hour remaining: Unavailable</span><span class="remaining-credit-row" id="weekly-remaining">weekly remaining: Unavailable</span></span></span><label for="recipient">Recipient</label><select id="recipient"><option value="communicator">Communicator</option><option value="worker">Worker</option><option value="working_reviewer">Reviewer</option><option value="independent_reviewer">Independent reviewer</option><option value="coordinator">Coordinator</option><option value="decision_maker">Decision maker</option></select></div><div class="composer-buttons"><button id="resume-chat-queue" type="button" hidden>Resume queued</button><button id="pause-role" type="button" aria-label="Pause after role" title="Pause after role" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button><button id="stop-role" type="button" aria-label="Interrupt role" title="Interrupt role" hidden>■</button><button id="stop-chat" type="button" aria-label="Interrupt response" title="Interrupt response" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg></button><button id="send" type="submit" aria-label="Send message" title="Send message"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div></div></form></footer>
 <dialog id="pause-role-dialog" aria-label="Pause scheduled"><p id="pause-role-text"></p><button id="close-pause-role" type="button">OK</button></dialog>
 <dialog id="tasks-dialog"><div class="task-head"><h2>Tasks</h2><button type="button" id="close-tasks">Close</button></div><div class="task-layout"><nav class="task-list" aria-label="Tasks"><details id="task-sort-menu"><summary id="task-sort" aria-label="Sort tasks: number ascending" title="Sort tasks"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M7 12h10m-7 5h4"/></svg><span id="task-sort-label">Number A–Z</span></summary><div id="task-sort-options" aria-label="Task sort modes"></div></details><div id="task-list"></div></nav><section id="task-detail" class="task-detail"><p>Select a task to view its details.</p></section></div></dialog>
 <dialog id="history-dialog" aria-labelledby="history-title"><div class="task-head"><h2 id="history-title">History</h2><button type="button" id="close-history">Close</button></div><div class="task-layout"><nav class="task-list" aria-label="History filters and tasks"><label for="history-search">Search communications</label><input id="history-search" type="search" placeholder="Search keyword"><fieldset id="history-roles"><legend>Agent roles</legend><label><input type="checkbox" value="worker"> Worker</label><label><input type="checkbox" value="working_reviewer"> Reviewer</label><label><input type="checkbox" value="independent_reviewer"> Independent reviewer</label><label><input type="checkbox" value="coordinator"> Coordinator</label><label><input type="checkbox" value="decision_maker"> Decision maker</label></fieldset><p class="task-meta">No roles selected shows all roles.</p><div id="history-tasks"></div></nav><section id="history-detail" class="task-detail" aria-live="polite"><p>Select a task to view its communications.</p></section></div></dialog>
@@ -263,7 +270,7 @@ dialog::backdrop { background: #0009; }
   <p class="task-meta" id="prompts-path"></p>
   <div id="prompts-fields" hidden>
     <p class="task-meta">Edit the role guidance below. The preview shows the standard request assembled by the runner for the current workflow mode; placeholders are filled in during a task. Recovery, queued messages and tool context can add further instructions.</p>
-    <label for="prompt-target">Workflow phase or chat role</label>
+    <label for="prompt-target">Workflow phase, decision maker task, or chat role</label>
     <select id="prompt-target">
       <optgroup label="Workflow phases">
         <option value="phases.implement">Worker · implementation</option>
@@ -272,7 +279,11 @@ dialog::backdrop { background: #0009; }
         <option value="phases.reviewer_fix">Reviewer · fixes</option>
         <option value="phases.independent_review">Independent reviewer · review</option>
         <option value="phases.coordinator">Coordinator · decisions</option>
-        <option value="phases.make_decision">Decision maker · automatic decisions</option>
+      </optgroup>
+      <optgroup label="Decision maker tasks">
+        <option value="phases.make_decision">Decision maker · Specification decision</option>
+        <option value="phases.make_decision_upgrade">Decision maker · Approve/decline upgrade</option>
+        <option value="phases.make_decision_help">Decision maker · Provide help</option>
       </optgroup>
       <optgroup label="Chat roles">
         <option value="chat.communicator">Communicator · chat</option>
@@ -1197,6 +1208,11 @@ const messageSearch = document.querySelector('#message-search'), messageSearchWr
 const send = document.querySelector('#send'), scroll = document.querySelector('#scroll');
 const stopChat = document.querySelector('#stop-chat'), stopRole = document.querySelector('#stop-role');
 const pauseRole = document.querySelector('#pause-role'), recipient = document.querySelector('#recipient');
+const remainingCreditsWrap = document.querySelector('.remaining-credits-wrap');
+const remainingCreditsTrigger = document.querySelector('#remaining-credits-trigger');
+const remainingCreditsPopup = document.querySelector('#remaining-credits-popup');
+const fiveHourRemaining = document.querySelector('#five-hour-remaining');
+const weeklyRemaining = document.querySelector('#weekly-remaining');
 const independentRecipient = recipient.querySelector('[value="independent_reviewer"]');
 const pauseRoleDialog = document.querySelector('#pause-role-dialog'), pauseRoleText = document.querySelector('#pause-role-text');
 const codexApprovalDialog = document.querySelector('#codex-approval-dialog');
@@ -1367,17 +1383,23 @@ function copyButton(label, getText) {
 }
 let snippet = null;
 const commandTemplates = {
+  approve: {text: '/approve', fields: []},
+  chat: {text: '/chat @role message', fields: [{after: '/chat @', length: 4}, {after: '/chat @role ', end: true}]},
   resume: {text: '/resume', fields: []},
   catchup: {text: '/catchup # ', fields: [{after: '#', optional: true}]},
   'resume-role': {text: '/resume @ # ', fields: [{after: '@'}, {after: '#', optional: true}]},
   start: {text: '/start @ # ', fields: [{after: '@'}, {after: '#', optional: true}, {end: true}]},
   'pause-task': {text: '/pause # ', fields: [{after: '#', optional: true}]},
+  'pause-after-task': {text: '/pause after task', fields: []},
   message: {text: '/message @ ', fields: [{after: '@'}, {end: true}]},
+  'message-at': {text: '/message@role text', fields: [{after: '/message@', length: 4}, {after: '/message@role ', end: true}]},
   messages: {text: '/messages', fields: []},
   delete: {text: '/delete ID', fields: [{after: '/delete ', length: 2}]},
   edit: {text: '/edit ID text', fields: [{after: '/edit ', length: 2}, {after: '/edit ID ', length: 4}]},
   resetlimit: {text: '/resetlimit ', fields: [{end: true}]},
-  'resetlimit-latest': {text: '/resetlimit latest', fields: []}
+  'resetlimit-latest': {text: '/resetlimit latest', fields: []},
+  status: {text: '/status', fields: []},
+  stop: {text: '/stop', fields: []}
 };
 function insertTemplate(name) {
   const template = commandTemplates[name];
@@ -1769,22 +1791,22 @@ function appendIncomingMessages(messages) {
   }
 }
 function renderActivities(state) {
-  const key = JSON.stringify([state.busy, state.workflow_running, state.role, state.active_agents, selectedChatView]);
+  const key = JSON.stringify([state.busy, state.direct_role_chat, state.workflow_running, state.role, state.active_agents, selectedChatView]);
   if (key === renderedActivityKey) return;
   renderedActivityKey = key;
   activityList.replaceChildren();
   const activities = [];
   const agents = state.active_agents || [];
   for (const agent of agents) {
-    const conversation = agent.role === 'communicator';
+    const conversation = agent.role === 'communicator' || agent.chat;
     if ((conversation && selectedChatView === 'workflow') || (!conversation && selectedChatView === 'conversation')) continue;
     const name = chatMessageLabel({role:agent.role});
     activities.push(agent.mode === 'thinking' ? name + ' is thinking...' :
       agent.mode === 'responding' ? name + (conversation ? ' is responding...' : ' is working...') :
       agent.label ? name + ' · ' + agent.label :
-      conversation ? 'Communicator is responding...' : name + ' is working…');
+      conversation ? name + ' is responding...' : name + ' is working…');
   }
-  if (state.busy && !agents.some(agent => agent.role === 'communicator') && selectedChatView !== 'workflow')
+  if (state.busy && !state.direct_role_chat && !agents.some(agent => agent.role === 'communicator') && selectedChatView !== 'workflow')
     activities.push('Communicator is responding...');
   if (state.workflow_running && !agents.some(agent => agent.role !== 'communicator') && selectedChatView !== 'conversation')
     activities.push(state.role ? chatMessageLabel({role:state.role}) + ' is working…' : 'Workflow is running…');
@@ -1940,8 +1962,61 @@ scroll.addEventListener('wheel', event => {
   if (event.deltaY < 0 && scroll.scrollTop <= 40 && olderLoadArmed) { olderLoadArmed = false; loadOlderMessages(); }
 });
 recipient.addEventListener('change', () => { stopError = ''; if (lastChatState) render(lastChatState); });
+let remainingCreditsRequest = 0;
+function closeRemainingCredits() {
+  if (remainingCreditsPopup.hidden) return;
+  remainingCreditsPopup.hidden = true;
+  remainingCreditsTrigger.setAttribute('aria-expanded', 'false');
+  remainingCreditsRequest++;
+}
+async function loadRemainingCredits(request) {
+  fiveHourRemaining.textContent = weeklyRemaining.textContent = 'Loading...';
+  try {
+    const data = await postSettings('/api/remaining-credits', {});
+    if (request !== remainingCreditsRequest || remainingCreditsPopup.hidden) return;
+    const limits = data.limits || {};
+    const time = date => String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0');
+    const display = (label, window, weekly) => {
+      if (!Number.isFinite(window?.percent)) return label + ': Unavailable';
+      let value = label + ': ' + window.percent + '%';
+      if (Number.isFinite(window.reset_at)) {
+        const reset = new Date(window.reset_at * 1000);
+        let resetLabel = time(reset);
+        if (weekly) {
+          const now = new Date();
+          const sameDay = reset.getFullYear() === now.getFullYear() && reset.getMonth() === now.getMonth() && reset.getDate() === now.getDate();
+          if (!sameDay) {
+            const weekday = new Intl.DateTimeFormat('en', {weekday: 'short'}).format(reset);
+            const date = reset.getFullYear() + '-' + String(reset.getMonth() + 1).padStart(2, '0') + '-' + String(reset.getDate()).padStart(2, '0');
+            resetLabel = weekday + ' ' + date + ' ' + resetLabel;
+          }
+        }
+        value += ' (resets ' + resetLabel + ')';
+      }
+      return value;
+    };
+    fiveHourRemaining.textContent = display('5 hour remaining', limits.five_hour, false);
+    weeklyRemaining.textContent = display('weekly remaining', limits.weekly, true);
+  } catch (_) {
+    if (request === remainingCreditsRequest && !remainingCreditsPopup.hidden)
+      fiveHourRemaining.textContent = weeklyRemaining.textContent = 'Unavailable';
+  }
+}
+remainingCreditsTrigger.addEventListener('click', event => {
+  event.stopPropagation();
+  if (!remainingCreditsPopup.hidden) { closeRemainingCredits(); return; }
+  remainingCreditsPopup.hidden = false;
+  remainingCreditsTrigger.setAttribute('aria-expanded', 'true');
+  loadRemainingCredits(++remainingCreditsRequest);
+});
+document.addEventListener('click', event => {
+  if (!remainingCreditsWrap.contains(event.target)) closeRemainingCredits();
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') closeRemainingCredits();
+});
 messageSearch.addEventListener('input', () => scheduleMessageSearch());
-function isCommand(text) { return text.trimStart().startsWith('/'); }
+function isCommand(text) { return text.split(/\r?\n/).some(line => line.startsWith('/')); }
 input.addEventListener('input', () => { send.disabled = sending; if (stopError) { stopError = ''; if (lastChatState) render(lastChatState); } });
 input.addEventListener('input', scheduleDraftSave);
 async function refresh() {
@@ -1990,7 +2065,9 @@ async function sendText(text) {
 }
 form.addEventListener('submit', async event => {
   event.preventDefault(); closeFileSuggestions(); const text = input.value;
-  const outgoing = recipient.value === 'communicator' || isCommand(text) ? text : '/message @' + recipient.value + ' ' + text;
+  const activeRole = (lastChatState?.active_agents || []).some(agent => agent.role === recipient.value);
+  const outgoing = recipient.value === 'communicator' || isCommand(text) ? text :
+    (activeRole ? '/message @' : '/chat @') + recipient.value + ' ' + text;
   if (text.trim() && await sendText(outgoing) && input.value === text) { clearProjectDraft(); input.value = ''; snippet = null; send.disabled = false; }
 });
 resumeChatQueue.addEventListener('click', async () => {

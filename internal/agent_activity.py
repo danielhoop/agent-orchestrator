@@ -17,7 +17,7 @@ def command_label(command):
     match = re.search(r'(?:^|[;&|]\s*)(?:rg|grep|Select-String)\s+', unwrapped, re.IGNORECASE)
     if match:
         return 'Searching files'
-    return 'Running ' + (unwrapped[:180] + ('…' if len(unwrapped) > 180 else ''))
+    return 'Running ' + (unwrapped[:210] + ('…' if len(unwrapped) > 210 else ''))
 
 
 class CodexActivity:
@@ -37,8 +37,6 @@ class CodexActivity:
         if kind == 'reasoning':
             return {'mode': 'thinking'}
         identifier = str(item.get('id', ''))
-        if not identifier:
-            return None
         status = item.get('status') or ('completed' if event['type'] == 'item.completed' else 'in_progress')
         entries = []
         if kind == 'command_execution':
@@ -61,6 +59,16 @@ class CodexActivity:
         elif kind == 'collab_tool_call':
             tool = str(item.get('tool', ''))
             entries.append(('Using ' + (tool or 'collaboration tool'), tool, None))
+        elif kind in ('tool_call', 'function_call') or (isinstance(kind, str) and 'tool_call' in kind):
+            name = str(item.get('name') or item.get('tool') or item.get('server') or '').strip()
+            command = item.get('command')
+            if command:
+                detail = str(command)
+                label = command_label(detail)
+            else:
+                detail = name
+                label = 'Using ' + (name or 'tool')
+            entries.append((label, detail, None))
         elif kind == 'error':
             message = str(item.get('message', ''))
             entries.append(('Error', message, None))
@@ -68,6 +76,8 @@ class CodexActivity:
             entries.append((kind.replace('_', ' ').capitalize(), '', None))
         else:
             return None
+        if not identifier:
+            return {'mode': 'working', 'label': entries[-1][0]} if entries else None
         for index, (label, detail, exit_code) in enumerate(entries):
             self.actions[(identifier, index)] = {'kind': kind, 'label': label, 'detail': detail[:4000],
                                                  'status': status, 'exit_code': exit_code}

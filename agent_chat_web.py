@@ -114,6 +114,7 @@ class ChatService:
         self.invoke = invoke or self._invoke
         self.worker = None
         self.busy = False
+        self.direct_role_chat = False
         self.chat_cancel = None
         self.chat_process = None
         self.chat_cancellable = False
@@ -183,6 +184,7 @@ class ChatService:
                     'has_older_messages': start > 0,
                     'queued_message_indexes': [index for index, message in enumerate(self.messages) if message.get('queued')],
                     'busy': self.busy, 'chat_cancellable': self.chat_cancellable,
+                    'direct_role_chat': self.direct_role_chat,
                     'queued_messages': sum(bool(m.get('queued')) for m in self.messages), 'workflow_running': running,
                     'pending_codex_approval': pending_approval,
                     'coordinator_cancellable': bool(cancellable and self.control.active_interruptible_role == 'coordinator'),
@@ -279,6 +281,13 @@ class ChatService:
         if role == 'independent_reviewer' and not runner.independent_reviewer_enabled(self.config):
             raise ValueError('Independent reviewer is disabled in workflow settings.')
         return role
+
+    def remaining_credits(self):
+        try:
+            command = runner.executable_command(getattr(self.args, 'codex', 'codex'))
+        except ValueError:
+            return {'limits': None}
+        return {'limits': runner.read_codex_rate_limits(command, self.config.get('project_dir', runner.ROOT))}
 
     def submit(self, message):
         if not isinstance(message, str) or not message.strip() or len(message) > 100000:
@@ -520,6 +529,21 @@ class ChatService:
             if role == 'coordinator':
                 prompt += runner.COORDINATOR_TOOL_INSTRUCTIONS
             templates['phases'][phase] = runner.append_tool_commands(prompt, config)
+        decision_templates = (
+            ('make_decision_help', 'make_decision',
+             {'feedback': '[Previous findings, if any]', 'need_help_request': '[Problem and attempted approaches]',
+              'need_help_origin': 'implement'}),
+            ('make_decision_upgrade', 'upgrade_decision',
+             {'feedback': '[Previous findings, if any]', 'checkpoint_status': 'UPGRADE',
+              'checkpoint_detail': '[Exact UPGRADE request]'}),
+        )
+        for key, phase, state in decision_templates:
+            role = runner.WORKFLOW_PHASES[phase]
+            prompt = runner.workflow_prompt(config, self.args, '[Task file path]', '[Task history path]',
+                                            state, phase, mode, final_phase, '[EDITABLE GUIDANCE]')
+            if role == 'coordinator':
+                prompt += runner.COORDINATOR_TOOL_INSTRUCTIONS
+            templates['phases'][key] = runner.append_tool_commands(prompt, config)
         for role in runner.DEFAULT_AGENT_PROMPTS['chat']:
             prompt = runner.chat_prompt(config, role, '[User message]', getattr(self.args, 'config_path', None),
                                         guidance='[EDITABLE GUIDANCE]')
@@ -866,7 +890,7 @@ class ChatService:
     def _agent_activity(self, role, identifier, event, **data):
         with self.lock:
             if event == 'started':
-                self.active_agents[identifier] = {'role': role, 'mode': 'working', 'label': ''}
+                self.active_agents[identifier] = {'role': role, 'mode': 'working', 'label': '', 'chat': bool(data.get('chat'))}
             elif event == 'activity' and identifier in self.active_agents:
                 self.active_agents[identifier].update(mode=data['mode'], label=data.get('label', ''))
             elif event == 'message':
@@ -887,10 +911,19 @@ class ChatService:
     def command(self, command):
         if not isinstance(command, str) or not command.strip() or len(command) > 100000:
             raise ValueError('Enter a command of up to 100,000 characters.')
-        name = command.strip().split(maxsplit=1)[0].lower()
-        if not (name in ('/resume', '/start', '/pause', '/stop', '/message', '/messages', '/messagequeue', '/edit', '/delete', '/resetlimit', '/catchup', '/status') or name.startswith('/message@')):
-            raise ValueError('Unknown command. Open Actions for available commands.')
-        starting = name in ('/resume', '/start', '/catchup')
+        batch = runner.split_command_batch(command)
+        command_names = [item.split(maxsplit=1)[0].lower() for item in (batch or [command.strip()])]
+        if command_names[0] == '/chat':
+            parts = command.strip().split(maxsplit=2)
+            if len(parts) != 3 or not parts[1].startswith('@'):
+                raise ValueError('Usage: /chat @role message')
+            role = self.workflow_role(parts[1][1:].lower())
+            self._start_role_chat(role, parts[2])
+            return
+        for name in command_names:
+            if not (name in ('/resume', '/start', '/pause', '/stop', '/approve', '/message', '/messages', '/messagequeue', '/edit', '/delete', '/resetlimit', '/catchup', '/status') or name.startswith('/message@')):
+                raise ValueError('Unknown command. Open Actions for available commands.')
+        starting = any(name in ('/resume', '/start', '/catchup') for name in command_names)
         with self.lock:
             if starting and self.restart_required:
                 raise RuntimeError('Restart the orchestrator to apply saved configuration before starting work.')
@@ -910,6 +943,38 @@ class ChatService:
             if starting:
                 with self.lock:
                     self.workflow_starting = False
+
+    def _start_role_chat(self, role, text):
+        if not text.strip():
+            raise ValueError('Enter a message after the role name.')
+        with self.control.lock, self.lock:
+            if self.restart_required:
+                raise RuntimeError('Restart the orchestrator to apply saved configuration before continuing.')
+            if self.busy or self.workflow_starting:
+                raise RuntimeError('Wait for the current response before starting a role chat.')
+            if any(agent.get('role') == role for agent in self.active_agents.values()):
+                raise RuntimeError(f'{role.replace("_", " ").title()} is active; use /message to send guidance.')
+            self.messages.append({'role': 'user', 'text': f'/chat @{role} {text}',
+                                  'timestamp': self._message_timestamp()})
+            self._save()
+            self.busy = True
+            self.direct_role_chat = True
+            self.progress = []
+            self.worker = threading.Thread(target=self._run_role_chat, args=(role, text), daemon=False)
+            self.worker.start()
+
+    def _run_role_chat(self, role, text):
+        runner._workflow_events.sink = self._workflow_event
+        runner._workflow_events.activity_sink = self._agent_activity
+        try:
+            self.control.chat(role, text, None, None)
+        finally:
+            with self.lock:
+                self.busy = False
+                self.direct_role_chat = False
+                self.chat_cancellable = False
+            runner._workflow_events.sink = None
+            runner._workflow_events.activity_sink = None
 
     def _answer(self, message):
         while True:
@@ -1090,7 +1155,8 @@ class ChatService:
         session_path = self.communicator_session
         registry = json.loads(session_path.read_text(encoding='utf-8')) if session_path.exists() else {'roles': {}}
         settings = dict(runner.role_settings(config, role), project_dir=config['project_dir'],
-                        task_dir=config.get('task_dir'), orchestrator_root=config.get('orchestrator_root'),
+                        task_dir=config.get('task_dir'), orch_history_dir=config.get('orch_history_dir'),
+                        orchestrator_root=config.get('orchestrator_root'),
                         tool_commands=config.get('tool_commands', {}),
                         codex_skip_git_repo_check=config.get('codex_skip_git_repo_check', False),
                         project_config_path=getattr(self.args, 'config_path', None),
@@ -1374,7 +1440,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path not in ('/api/messages', '/api/command', '/api/task', '/api/findings', '/api/reset-role',
                              '/api/agent-intelligence/choices',
-                             '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode', '/api/open-project', '/api/choose-project-directory', '/api/remove-project', '/api/project-settings', '/api/stop-chat', '/api/stop-coordinator', '/api/stop-role', '/api/pause-after-role', '/api/resume-chat-queue', '/api/resolve-codex-approval'):
+                             '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode', '/api/open-project', '/api/choose-project-directory', '/api/remove-project', '/api/project-settings', '/api/stop-chat', '/api/stop-coordinator', '/api/stop-role', '/api/pause-after-role', '/api/resume-chat-queue', '/api/resolve-codex-approval', '/api/remaining-credits'):
             self._json(404, {'error': 'Not found.'})
             return
         try:
@@ -1385,6 +1451,9 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError('Invalid request.')
+            if self.path == '/api/remaining-credits':
+                self._json(200, self.server.service.remaining_credits())
+                return
             if self.path == '/api/resume-chat-queue':
                 self.server.service.resume_queued_chat()
                 self._json(202, {'accepted': True})
