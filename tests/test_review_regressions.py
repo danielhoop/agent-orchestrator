@@ -304,7 +304,7 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertEqual(final_state['worker_continuations'], 1)
             self.assertEqual(final_state['worker_handoffs'], 1)
 
-    def test_disabled_elevation_auto_declines_and_pauses_at_requesting_phase(self):
+    def test_disabled_elevation_returns_decline_to_requesting_role(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             tasks = root / 'tasks'
@@ -330,10 +330,14 @@ class ReviewRegressionTests(unittest.TestCase):
             args = SimpleNamespace(codex='codex', resume_task='001', requested_role=None,
                                    _console_control=control, schedule=None, allow_partial_dependencies=False)
             calls = []
+            prompts = []
 
             def invoke(command, role, prompt, call_config, registry, registry_path, call_history, phase, *args, **kwargs):
                 calls.append((role, phase, call_config.get('codex_yolo', False)))
-                return 'UPGRADE', 'Retry the blocked smoke test.'
+                prompts.append(prompt)
+                if len(calls) == 1:
+                    return 'UPGRADE', 'Retry the blocked smoke test.'
+                return 'PASS', 'The alternate smoke-test path passed.'
 
             with patch.object(runner, 'executable_command', return_value=[]), \
                     patch.object(runner, 'invoke', side_effect=invoke), patch.object(runner, 'emit_workflow_event') as event, \
@@ -341,34 +345,14 @@ class ReviewRegressionTests(unittest.TestCase):
                 runner.execute_task(args, config, task, history_root)
 
             final_state = json.loads((history / 'state.json').read_text(encoding='utf-8'))
-            self.assertEqual(calls, [('worker', 'worker_fix', False)])
-            self.assertEqual(final_state['phase'], 'stopped')
-            self.assertEqual(final_state['stopped_phase'], 'worker_fix')
-            self.assertEqual(final_state['stop_reason'], 'elevation_disabled')
+            self.assertEqual(calls, [('worker', 'worker_fix', False), ('worker', 'worker_fix', False)])
+            self.assertIn('UPGRADE_DECLINED', prompts[1])
+            self.assertIn('Temporary full-access escalation is disabled for this session.', prompts[1])
+            self.assertIn('Original request: Retry the blocked smoke test.', prompts[1])
+            self.assertEqual(final_state['phase'], 'deferred')
             self.assertEqual(final_state['worker_loops'], 1)
             self.assertEqual(final_state['worker_continuations'], 1)
-            self.assertIn('Config → Execution', final_state['feedback'])
-            self.assertIn('`/resume`', final_state['feedback'])
-            event.assert_any_call('system', runner.ELEVATION_DISABLED_MESSAGE)
-
-            control.queue_message('worker', 'Try the smoke test through the local adapter path.', '001')
-            resume_calls = []
-
-            def resume_invoke(command, role, prompt, call_config, registry, registry_path, call_history, phase, *args, **kwargs):
-                resume_calls.append((role, phase, call_config.get('codex_yolo', False), prompt))
-                return 'PASS', 'The alternate smoke-test path passed.'
-
-            with patch.object(runner, 'executable_command', return_value=[]), \
-                    patch.object(runner, 'invoke', side_effect=resume_invoke), patch('builtins.print'):
-                runner.execute_task(args, config, task, history_root)
-
-            resumed_state = json.loads((history / 'state.json').read_text(encoding='utf-8'))
-            self.assertEqual(len(resume_calls), 1)
-            self.assertEqual(resume_calls[0][:3], ('worker', 'worker_fix', False))
-            self.assertIn('Try the smoke test through the local adapter path.', resume_calls[0][3])
-            self.assertEqual(resumed_state['phase'], 'deferred')
-            self.assertEqual(resumed_state['worker_loops'], 1)
-            self.assertEqual(resumed_state['worker_continuations'], 1)
+            event.assert_any_call('system', 'Full-access request declined because temporary escalation is disabled; returning to the requesting role.')
 
     def test_error_during_completion_releases_console_lock(self):
         with tempfile.TemporaryDirectory() as directory:

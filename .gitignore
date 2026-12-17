@@ -2,3 +2,4 @@
 .agent_orch/
 __pycache__/
 *.pyc
+secret/

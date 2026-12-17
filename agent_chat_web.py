@@ -22,6 +22,7 @@ from pathlib import Path
 import agent_orchestrator as runner
 from internal.communicator_tools import validate_handoff
 from internal.codex_models import list_codex_models
+from internal.orchestrator_tools import handle as handle_orchestrator_tool
 from internal.task_setup import create_task_plan
 
 
@@ -401,6 +402,63 @@ class ChatService:
                 tasks.append({'id': entry['id'], 'file': entry['file'], 'attempts': attempts})
         return tasks
 
+    def blocked_notifications(self):
+        history_root = Path(self.config['orch_history_dir']).expanduser().resolve()
+        task_dir = Path(self.config['task_dir']).expanduser().resolve()
+        base = history_root / runner.directory_hash(task_dir, history_root)
+        directory = base / 'blocked-notifications'
+        notifications = []
+        if not directory.exists():
+            return {'notifications': notifications}
+        for path in sorted(directory.glob('*.json')):
+            if not re.fullmatch(r'[0-9a-f]{24}\.json', path.name):
+                continue
+            try:
+                item = json.loads(path.read_text(encoding='utf-8-sig'))
+                history_task = item.get('history_task')
+                decision_file = item.get('decision_file')
+                if (item.get('id') != path.stem or not isinstance(history_task, str) or
+                        history_task in ('.', '..') or Path(history_task).name != history_task or
+                        not isinstance(decision_file, str) or
+                        not re.fullmatch(r'decision-[A-Za-z0-9-]+\.json', decision_file)):
+                    continue
+                decision_path = (base / history_task / decision_file).resolve()
+                decision_path.relative_to(base.resolve())
+                decision = json.loads(decision_path.read_text(encoding='utf-8-sig'))
+                action = decision.get('action')
+                if not isinstance(action, str) or not action.startswith('RESUME '):
+                    continue
+                if runner.task_id(action.split(' ', 1)[1]) != runner.task_id(item['target_task']):
+                    continue
+                created_at = item.get('created_at', 0)
+                if type(created_at) not in (int, float):
+                    created_at = 0
+                notifications.append({
+                    'id': item['id'], 'task': item['task'], 'target_task': item['target_task'],
+                    'created_at': created_at, 'done': bool(item.get('done', False)),
+                    'message': str(decision.get('reason', 'The coordinator did not record a message.')),
+                })
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        notifications.sort(key=lambda item: (item['created_at'], item['id']), reverse=True)
+        return {'notifications': notifications}
+
+    def set_blocked_notification_done(self, identifier, done):
+        if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{24}', identifier) or type(done) is not bool:
+            raise ValueError('Invalid blocked decision update.')
+        history_root = Path(self.config['orch_history_dir']).expanduser().resolve()
+        task_dir = Path(self.config['task_dir']).expanduser().resolve()
+        base = history_root / runner.directory_hash(task_dir, history_root)
+        path = base / 'blocked-notifications' / (identifier + '.json')
+        if not path.is_file():
+            raise ValueError('Blocked decision not found.')
+        item = json.loads(path.read_text(encoding='utf-8-sig'))
+        if item.get('id') != identifier:
+            raise ValueError('Blocked decision not found.')
+        item['done'] = done
+        runner.save(path, item)
+        return {'id': identifier, 'done': done}
+
     def task(self, identifier):
         folder, base, entry = self._task_entry(identifier)
         content = (folder / entry['file']).read_bytes()
@@ -523,16 +581,17 @@ class ChatService:
         templates = {'phases': {}, 'chat': {}}
         for phase, role in runner.WORKFLOW_PHASES.items():
             state = {'feedback': '[Previous findings, if any]', 'last_worker_report': '[Worker report, when available]'}
+            if phase == 'intelligent_work':
+                state.update(need_help_request='[Problem and attempted approaches]', need_help_origin='implement')
             prompt = runner.workflow_prompt(config, self.args, '[Task file path]', '[Task history path]',
                                             state, phase, mode, final_phase, '[EDITABLE GUIDANCE]')
             prompt = runner.append_review_python(prompt, config, role)
             if role == 'coordinator':
                 prompt += runner.COORDINATOR_TOOL_INSTRUCTIONS
+            elif phase == 'make_decision':
+                prompt += runner.DECISION_MAKER_TOOL_INSTRUCTIONS
             templates['phases'][phase] = runner.append_tool_commands(prompt, config)
         decision_templates = (
-            ('make_decision_help', 'make_decision',
-             {'feedback': '[Previous findings, if any]', 'need_help_request': '[Problem and attempted approaches]',
-              'need_help_origin': 'implement'}),
             ('make_decision_upgrade', 'upgrade_decision',
              {'feedback': '[Previous findings, if any]', 'checkpoint_status': 'UPGRADE',
               'checkpoint_detail': '[Exact UPGRADE request]'}),
@@ -566,6 +625,9 @@ class ChatService:
             if version != current_version:
                 raise RuntimeError('Agent instructions changed on disk. Reopen the editor before saving.')
             data = {} if content is None else json.loads(content.decode('utf-8-sig'))
+            if 'make_decision_help' in data.get('phases', {}):
+                data['phases'].setdefault('intelligent_work', data['phases']['make_decision_help'])
+                del data['phases']['make_decision_help']
             for section, entries in changes.items():
                 data.setdefault(section, {}).update(entries)
             runner.save(path, data)
@@ -1020,6 +1082,20 @@ class ChatService:
                 except (OSError, ValueError, RuntimeError) as exc:
                     self._workflow_event('error', f'Task plan could not be saved: {exc}')
                     return False
+            if actions and 'task_mutation' in actions:
+                try:
+                    result = self._apply_task_mutation(actions['task_mutation'])
+                    if 'depends' in result:
+                        depends = ', '.join(result['depends']) or '(none)'
+                        message = f"Dependencies updated for task {result['task']}: {depends}."
+                    elif result['obsolete']:
+                        message = f"Task {result['task']} marked obsolete."
+                    else:
+                        message = f"Task {result['task']} is no longer obsolete."
+                    self._workflow_event('system', message)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self._workflow_event('error', f'Task queue change could not be applied: {exc}')
+                    return False
             if actions and 'handoff' in actions:
                 try:
                     self._forward_handoff(actions['handoff'])
@@ -1141,6 +1217,16 @@ class ChatService:
                     raise RuntimeError('Pause the workflow before saving a task plan.')
                 return create_task_plan(self.config, plan)
 
+    def _apply_task_mutation(self, mutation):
+        with self.control.lock:
+            with self.lock:
+                if self.workflow_starting or (self.control.running and self.control.running.is_alive()):
+                    raise RuntimeError('Pause the workflow before changing task queue state.')
+                base, _ = runner.inventory(Path(self.config['task_dir']), Path(self.config['orch_history_dir']),
+                                           self.config.get('completed_file'))
+                context = {'config': self.config, 'history': str(base)}
+                return handle_orchestrator_tool(context, mutation['name'], mutation['arguments'])
+
     def _forward_handoff(self, handoff):
         with self.control.lock:
             with self.lock:
@@ -1167,9 +1253,11 @@ class ChatService:
             context_path = Path(directory) / 'context.json'
             request_path = Path(directory) / 'handoff.json'
             task_plan_path = Path(directory) / 'task-plan.json'
+            task_mutation_path = Path(directory) / 'task-mutation.json'
             with self.control.lock:
                 activity = {'task': self.control.task, 'role': self.control.role,
-                            'running': bool(self.control.running and self.control.running.is_alive())}
+                            'running': bool(self.control.running and self.control.running.is_alive()),
+                            'workflow_starting': self.workflow_starting}
             context = {
                 'config': {key: config[key] for key in ('task_dir', 'orch_history_dir', 'completed_file', 'schedule', 'workflow_mode')
                            if key in config},
@@ -1179,6 +1267,7 @@ class ChatService:
                 'web_chat_root': str(self.history.parent),
                 'request': str(request_path),
                 'task_plan': str(task_plan_path),
+                'task_mutation': str(task_mutation_path),
             }
             runner.save(context_path, context)
             settings['communicator_context'] = context_path.as_posix()
@@ -1222,6 +1311,8 @@ class ChatService:
                 actions['handoff'] = validate_handoff(json.loads(request_path.read_text(encoding='utf-8')))
             if task_plan_path.exists():
                 actions['task_plan'] = json.loads(task_plan_path.read_text(encoding='utf-8'))
+            if task_mutation_path.exists():
+                actions['task_mutation'] = json.loads(task_mutation_path.read_text(encoding='utf-8'))
             return response, actions or None
 
     def wait(self):
@@ -1401,6 +1492,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {'tasks': self.server.service.task_history()})
             except (ValueError, OSError) as exc:
                 self._json(400, {'error': str(exc)})
+        elif self.path == '/api/blocked-notifications':
+            try:
+                self._json(200, self.server.service.blocked_notifications())
+            except (ValueError, OSError) as exc:
+                self._json(400, {'error': str(exc)})
         elif self.path == '/api/tasks':
             self._json(200, {'tasks': self.server.service.tasks()})
         elif urlsplit(self.path).path == '/api/task':
@@ -1440,7 +1536,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path not in ('/api/messages', '/api/command', '/api/task', '/api/findings', '/api/reset-role',
                              '/api/agent-intelligence/choices',
-                             '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode', '/api/open-project', '/api/choose-project-directory', '/api/remove-project', '/api/project-settings', '/api/stop-chat', '/api/stop-coordinator', '/api/stop-role', '/api/pause-after-role', '/api/resume-chat-queue', '/api/resolve-codex-approval', '/api/remaining-credits'):
+                             '/api/reset-roles', '/api/agent-prompts', '/api/agent-intelligence', '/api/workflow-mode', '/api/open-project', '/api/choose-project-directory', '/api/remove-project', '/api/project-settings', '/api/stop-chat', '/api/stop-coordinator', '/api/stop-role', '/api/pause-after-role', '/api/resume-chat-queue', '/api/resolve-codex-approval', '/api/remaining-credits', '/api/blocked-notifications'):
             self._json(404, {'error': 'Not found.'})
             return
         try:
@@ -1451,6 +1547,9 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError('Invalid request.')
+            if self.path == '/api/blocked-notifications':
+                self._json(200, self.server.service.set_blocked_notification_done(data.get('id'), data.get('done')))
+                return
             if self.path == '/api/remaining-credits':
                 self._json(200, self.server.service.remaining_credits())
                 return

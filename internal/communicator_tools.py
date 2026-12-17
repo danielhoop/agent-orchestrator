@@ -9,6 +9,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import agent_orchestrator as runner
 from internal.orchestrator_tools import TEXT, schema, serve
+from internal.task_mutations import TASK_MUTATION_NAMES, TASK_MUTATION_TOOLS, prepare_task_mutation
 from internal.task_setup import resolve_task_plan, validate_task_plan
 
 
@@ -38,6 +39,7 @@ TOOLS = [
                                       'items': schema({'key': TEXT, 'title': TEXT, 'instructions': TEXT,
                                                        'depends_on': {'type': 'array', 'items': TEXT}},
                                                       ['key', 'title', 'instructions'])}}, ['tasks'])},
+    *TASK_MUTATION_TOOLS,
     {'name': 'forward_handoff',
      'description': 'Stage one explicitly requested handoff for the web workflow to apply after this turn. '
                     'Omit task when resuming the latest task, or for unscoped queue guidance when not resuming.',
@@ -72,6 +74,28 @@ def read_record(root, path):
     return json.loads(project_path(root, path).read_text(encoding='utf-8-sig'))
 
 
+def stage_task_mutation(context, name, arguments):
+    activity = context.get('activity') or {}
+    if activity.get('running') or activity.get('workflow_starting'):
+        raise ValueError('Pause the workflow before changing task queue state.')
+    task_plan = context.get('task_plan')
+    if task_plan and Path(task_plan).is_file():
+        raise ValueError('Create new tasks and change existing task queue state in separate chat turns.')
+    config = context['config']
+    folder = Path(config['task_dir']).resolve()
+    base, entries = runner.inventory(folder, Path(config['orch_history_dir']), config.get('completed_file'))
+    _base, _entries, action = prepare_task_mutation(context, name, arguments, (base, entries))
+    staged = {'name': name, 'arguments': action}
+    request = Path(context['task_mutation'])
+    if request.is_file():
+        if staged != read_record(request.parent, request):
+            raise ValueError('Only one task queue change can be staged per turn.')
+    else:
+        runner.save(request, staged)
+    return {'status': 'staged', **action,
+            'detail': 'The workflow service will apply the validated change after this chat turn succeeds.'}
+
+
 def excerpt(value, limit=EXCERPT_LIMIT):
     return value[:limit] + ('\n[Excerpt truncated]' if len(value) > limit else '')
 
@@ -101,6 +125,9 @@ def handle(context, name, arguments):
         return {'source': str(path), 'guide': path.read_text(encoding='utf-8')}
 
     if name == 'create_tasks':
+        task_mutation = context.get('task_mutation')
+        if task_mutation and Path(task_mutation).is_file():
+            raise ValueError('Create new tasks and change existing task queue state in separate chat turns.')
         specs = validate_task_plan(arguments)
         config = context['config']
         _, entries = runner.inventory(Path(config['task_dir']), Path(config['orch_history_dir']), config.get('completed_file'))
@@ -114,6 +141,9 @@ def handle(context, name, arguments):
             runner.save(request, action)
         return {'status': 'staged', 'tasks': [item['entry'] for item in resolved],
                 'detail': 'IDs are provisional until the web workflow publishes the plan.'}
+
+    if name in TASK_MUTATION_NAMES:
+        return stage_task_mutation(context, name, arguments)
 
     if name == 'forward_handoff':
         action = validate_handoff(arguments)

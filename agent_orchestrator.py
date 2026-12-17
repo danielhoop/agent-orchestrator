@@ -33,6 +33,22 @@ def emit_workflow_event(role, text):
         sink(role, text)
 
 
+def strip_chat_role_heading(text, role):
+    """Remove a leading Markdown heading that repeats the chat's role label."""
+    label = role.replace('_', ' ').title()
+    lines = text.lstrip().splitlines()
+    if not lines:
+        return ''
+    first = lines[0].strip()
+    atx = re.fullmatch(r'#{1,6}\s+(.+?)\s*#*', first)
+    if atx and atx.group(1).strip() == label:
+        return '\n'.join(lines[1:]).lstrip('\r\n')
+    if (first == label and len(lines) > 1
+            and re.fullmatch(r'\s*(?:-{3,}|={3,})\s*', lines[1])):
+        return '\n'.join(lines[2:]).lstrip('\r\n')
+    return text
+
+
 def split_command_batch(text):
     """Split a command message only at lines whose first character starts a slash command."""
     lines = text.splitlines()
@@ -198,7 +214,7 @@ class ConsoleControl:
                     '/approve [@ROLE]: Approve the next role invocation, or the next invocation of ROLE, once',
                     '/message [@role|role] text: Queue guidance for the active, specified, or next role',
                     '/message@role text: Queue guidance for a specified role',
-                    '  Roles: worker, reviewer (working_reviewer), independent_reviewer, coordinator (orchestrator)',
+                    '  Roles: worker, intelligent_worker, reviewer (working_reviewer), independent_reviewer, coordinator (orchestrator)',
                     '/messages or /messagequeue: List messages and delivery status',
                     '/edit ID text: Replace the text of a queued message',
                     '/delete ID: Delete a queued message',
@@ -243,18 +259,19 @@ class ConsoleControl:
                     rest = remaining.strip()
                 role = aliases.get(target.lower()) if target else self.role
                 if not rest or (not role and (target or not self.launch)):
-                    self.report('Usage: /message [@role] text\nRoles: worker, reviewer (working_reviewer), independent_reviewer, coordinator (orchestrator)', flush=True)
+                    self.report('Usage: /message [@role] text\nRoles: worker, intelligent_worker, reviewer (working_reviewer), independent_reviewer, coordinator (orchestrator)', flush=True)
                     return
                 message = self.queue_message(role, rest)
                 self.report(f"Queued {message['id']} for {role or 'the next agent'}", flush=True)
             elif command == '/approve':
                 aliases = {'reviewer': 'working_reviewer', 'worker': 'worker',
+                           'intelligent_worker': 'intelligent_worker',
                            'working_reviewer': 'working_reviewer',
                            'independent_reviewer': 'independent_reviewer'}
                 target = parts[1].lstrip('@').lower() if len(parts) == 2 else None
                 role = aliases.get(target) if target else None
                 if len(parts) > 2 or (target and role is None):
-                    self.report('Usage: /approve [@worker|@reviewer|@independent_reviewer]', flush=True)
+                    self.report('Usage: /approve [@worker|@intelligent_worker|@reviewer|@independent_reviewer]', flush=True)
                     return
                 if self.data.get('approve_next_upgrade'):
                     raise RuntimeError('A user approval is already pending for a role invocation.')
@@ -576,7 +593,7 @@ def executable_command(executable):
         return [node, str(script)]
     return [str(path)]
 
-ROLES = ('worker', 'working_reviewer', 'independent_reviewer')
+ROLES = ('worker', 'intelligent_worker', 'working_reviewer', 'independent_reviewer')
 AGENT_ROLES = (*ROLES, 'coordinator', 'decision_maker', 'communicator')
 AGENT_INTELLIGENCE_KEYS = ('model', 'reasoning_effort')
 AGENT_SPEEDS = ('normal', 'fast')
@@ -589,6 +606,7 @@ WORKFLOW_MODES = {
 PENDING_STATUSES = ('review_pending', 'tests_pending')
 WORKFLOW_PHASES = {
     'implement': 'worker',
+    'intelligent_work': 'intelligent_worker',
     'working_review': 'working_reviewer',
     'worker_fix': 'worker',
     'reviewer_fix': 'working_reviewer',
@@ -607,12 +625,11 @@ DEFAULT_AGENT_PROMPTS = {
             'Independently inspect the actual changes against the task and acceptance criteria. Run appropriate tests. '
             'Do not modify implementation files. Do not approve unverified required work.'
         ),
-        'make_decision': ('Make a concrete decision resolving the reported question. Update the relevant task '
-                          'specifications with the decision and its rationale. Consider whether new tasks or dependencies '
-                          'are needed; identify each proposed task, its acceptance criteria and its prerequisites, '
-                          'and tell the coordinator which tasks must precede the current task. The coordinator will '
-                          'create tasks and record dependencies. Choose reasonable defaults when information is missing. '
-                          'Do not change task status, queue metadata, or completion records.'),
+        'make_decision': ('Make a concrete decision resolving the reported question. Update relevant existing task '
+                          'specifications with the decision and rationale. Use the available task tools to create any '
+                          'necessary tasks, set their complete dependency lists, and mark tasks obsolete when appropriate. '
+                          'Choose reasonable defaults when information is missing. If the decision cannot be made or a '
+                          'required task change cannot be applied safely, report BLOCKED with the reason.'),
         'make_decision_upgrade': (
             'Assess the exact UPGRADE request and decide whether the specified operation genuinely requires the '
             'requested access and is narrow enough to approve. Use UPGRADE_APPROVED only when both conditions hold; '
@@ -621,7 +638,7 @@ DEFAULT_AGENT_PROMPTS = {
             'resolve it while retaining the narrowest suitable sandbox and tool restrictions. Do not change persistent '
             'approval settings, and do not treat this flag as granting filesystem or operating-system access.'
         ),
-        'make_decision_help': (
+        'intelligent_work': (
             'Resolve the requesting role\'s problem directly. Inspect the relevant code and evidence, analyze the failure '
             'in depth, and test plausible approaches yourself. If you solve it, make the working code changes and explain '
             'the solution, verification, and what the requesting role should do next. If you cannot solve it, explain '
@@ -629,10 +646,15 @@ DEFAULT_AGENT_PROMPTS = {
             'someone else to try.'
         ),
         'coordinator': (
-            'Consider the reported issue and task requirements. Use insert_task for necessary tasks within the authorized '
-            'project scope. Use reorder_task to adjust the queue after checking task prerequisites. Use decide to select '
-            'CONTINUE_WORKER, CONTINUE_REVIEWER, STOP, or RESUME with a task number. Do not edit files directly. '
-            'Stop if permission or a user scope decision is needed.'
+            'Investigate the reported blocker and task requirements. Read the task history and prior attempts to identify '
+            'what each role tried, including whether the intelligent worker and decision maker were involved and what they '
+            'concluded. Treat their reports as evidence, and avoid repeating attempts that already failed. If an appropriate '
+            'role can still make progress, use decide to continue that role with concrete guidance. If the blocker cannot '
+            'currently be resolved, inspect the live task inventory and dependency graph. Choose another unfinished task '
+            'that has all prerequisites satisfied and does not depend directly or indirectly on the blocked task, and use '
+            'RESUME with its task ID. Preserve the blocked task and explain why the selected task is independent. '
+            'If no suitable task is ready, use STOP and explain the blocker and what is needed. Use task tools for necessary '
+            'queue changes within authorized scope. Do not edit files directly. Stop if permission or a user scope decision is needed.'
         ),
     },
     'chat': {
@@ -642,10 +664,10 @@ DEFAULT_AGENT_PROMPTS = {
 }
 STATUSES = {'PASS', 'CHANGES_REQUIRED', 'BLOCKED', 'DECISION_REQUIRED', 'NEED_HELP', 'UPGRADE', 'DOWNGRADE'}
 COORDINATOR_STATUSES = {'CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP'}
-ELEVATION_DISABLED_MESSAGE = (
-    'UPGRADE request declined: temporary full-access escalation is disabled. '
-    'To enable it, open Config → Execution and turn on “Allow temporary full-access escalation”, '
-    'then execute `/resume`'
+UPGRADE_DISABLED_FEEDBACK = (
+    'UPGRADE_DECLINED\n'
+    'Temporary full-access escalation is disabled for this session. '
+    'Continue with your current permissions and try another approach.'
 )
 
 
@@ -818,6 +840,8 @@ def dependency_graph(entries, *, allow_partial_dependencies=False, mode='rigorou
         for prerequisite in prerequisites:
             if prerequisite not in by_id:
                 raise ValueError(f"Task {entry['id']} depends on unknown task {prerequisite}")
+            if by_id[prerequisite]['status'] == 'obsolete':
+                raise ValueError(f"Task {entry['id']} depends on obsolete task {by_id[prerequisite]['id']}")
         graph[identifier] = prerequisites
     try:
         TopologicalSorter(graph).prepare()
@@ -877,6 +901,79 @@ def save(path, data):
     os.replace(tmp, path)
 
 
+def task_depends_on(entries, identifier, prerequisite):
+    """Return whether a task depends directly or indirectly on another task."""
+    by_id = {task_id(entry['id']): entry for entry in entries}
+    target = task_id(identifier)
+    required = task_id(prerequisite)
+    pending = list(by_id.get(target, {}).get('depends', []))
+    visited = set()
+    while pending:
+        current = task_id(pending.pop())
+        if current == required:
+            return True
+        if current in visited:
+            continue
+        visited.add(current)
+        pending.extend(by_id.get(current, {}).get('depends', []))
+    return False
+
+
+def record_blocked_route(base, history, state, source_task, action, reason, mode, args, completed_file=None):
+    """Save a reference to the coordinator's blocked decision when it resumes an independent ready task."""
+    if state.get('checkpoint_status') != 'BLOCKED' or not action.startswith('RESUME '):
+        return
+    requested_id = action.split(' ', 1)[1]
+    source_id = task_id(source_task.name.split('-', 1)[0])
+    target_id = task_id(requested_id)
+    if source_id == target_id:
+        return
+
+    _, entries = inventory(source_task.parent, base.parent, completed_file)
+    by_id = {task_id(entry['id']): entry for entry in entries}
+    source = by_id.get(source_id)
+    target = by_id.get(target_id)
+    if not source or not target or target['status'] in ('finished', 'obsolete', 'running'):
+        return
+    if not task_allowed_in_mode(target, mode):
+        return
+    waiting = dependency_graph(
+        entries,
+        allow_partial_dependencies=getattr(args, 'allow_partial_dependencies', False),
+        mode=mode,
+    )
+    if waiting[target_id] or task_depends_on(entries, target_id, source_id):
+        return
+
+    prefix = f"decision-{state.get('attempt_after', 0)}"
+    decision_path = None
+    for candidate in sorted(history.glob(prefix + '*.json')):
+        try:
+            decision = json.loads(candidate.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError):
+            continue
+        if decision.get('action') == action and decision.get('reason') == reason:
+            decision_path = candidate
+            break
+    if decision_path is None:
+        return
+
+    notification_id = hashlib.sha256(
+        f'{source_task.stem}:{decision_path.name}'.encode('utf-8')).hexdigest()[:24]
+    directory = base / 'blocked-notifications'
+    path = directory / (notification_id + '.json')
+    existing = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    save(path, {
+        'id': notification_id,
+        'task': source['id'],
+        'target_task': target['id'],
+        'history_task': source_task.stem,
+        'decision_file': decision_path.name,
+        'created_at': existing.get('created_at', time.time()),
+        'done': bool(existing.get('done', False)),
+    })
+
+
 def record_last_decision_session(registry_path, session_id):
     """Remember which task session the user can reopen for a decision chat."""
     registry_path = Path(registry_path)
@@ -909,7 +1006,8 @@ def role_settings(config, role):
     roles = config.get('roles', {})
     if not isinstance(roles, dict):
         raise ValueError('roles must be an object.')
-    key = 'coordinator' if role in ('communicator', 'decision_maker') and role not in roles else role
+    key = ('worker' if role == 'intelligent_worker' and role not in roles else
+           'coordinator' if role in ('communicator', 'decision_maker') and role not in roles else role)
     settings = roles.get(key, {})
     if not isinstance(settings, dict):
         raise ValueError(f'Role {key} must be an object.')
@@ -1132,7 +1230,13 @@ def validate_agent_prompts(data, path):
     result = {}
     for section, defaults in DEFAULT_AGENT_PROMPTS.items():
         overrides = data.get(section, {})
-        if not isinstance(overrides, dict) or overrides.keys() - defaults.keys():
+        if not isinstance(overrides, dict):
+            raise ValueError(f'{path}: invalid {section} keys. Use {", ".join(defaults)}')
+        overrides = dict(overrides)
+        if section == 'phases' and 'make_decision_help' in overrides:
+            overrides.setdefault('intelligent_work', overrides['make_decision_help'])
+            del overrides['make_decision_help']
+        if overrides.keys() - defaults.keys():
             raise ValueError(f'{path}: invalid {section} keys. Use {", ".join(defaults)}')
         if any(not isinstance(value, str) or not value.strip() for value in overrides.values()):
             raise ValueError(f'{path}: {section} instructions must be nonempty strings')
@@ -1162,8 +1266,9 @@ def chat_prompt(config, role, text, config_path=None, guidance=None):
     if role == 'communicator':
         return '\n\n'.join((
             'You are the Communicator, the human-facing chat for this project. Your session is separate '
-            'from the workflow roles. Worker implements, working_reviewer reviews or fixes, '
-            'independent_reviewer verifies, and coordinator decides what happens at workflow checkpoints.',
+            'from the workflow roles. The worker implements tasks, the intelligent worker solves in-depth coding help requests, '
+            'the working reviewer reviews or fixes changes, the independent reviewer verifies, and the coordinator decides '
+            'what happens at workflow checkpoints.',
             guidance,
             'Use workflow_guide.task_status to inspect the active task, queue, or task description. '
             'Use workflow_guide.task_history to read saved role responses, review findings, and decisions. '
@@ -1177,6 +1282,14 @@ def chat_prompt(config, role, text, config_path=None, guidance=None):
             'direct prerequisites and testable acceptance criteria for each task. The runner assigns '
             'numbers and saves dependencies. For requests to draft or discuss a plan, keep it in chat. '
             'Report staged requests as submitted. The web UI confirms which task files were created.',
+            'When the user explicitly asks to change an existing unfinished task’s direct prerequisites, pause the '
+            'workflow and call workflow_guide.set_dependencies with the task ID, the complete desired depends list, '
+            'and a reason. This replaces that task’s direct prerequisite list. The tool validates the live dependency '
+            'graph and applies the change after this chat turn succeeds. Do not edit tasks.json directly.',
+            'When the user explicitly asks to mark or unmark an unfinished task obsolete, pause the workflow and call '
+            'workflow_guide.set_task_obsolete with its task ID, obsolete=true to mark or false to restore it, and a '
+            'reason. Marking is allowed only when no other task depends on it. The tool updates the formal queue status '
+            'after this chat turn succeeds. Do not edit tasks.json directly.',
             'You may draft a handoff in chat without affecting work. When the current user explicitly '
             'asks you to inform, message, tell, or forward information to a workflow role, call '
             'workflow_guide.forward_handoff with the requested role, the actual '
@@ -1288,6 +1401,10 @@ def append_communicator_bridge(prompt, role, settings):
                    'For example, use method tools/call with params containing name task_status and arguments {}. '
                    'For handoff use name forward_handoff and its role, text, resume, and optional task arguments. '
                    'For task creation use name create_tasks with its tasks array. '
+                   'For an explicitly requested change to an existing task prerequisite use name set_dependencies '
+                   'with task, the complete depends array, and reason; pause the workflow first. '
+                   'For an explicitly requested obsolete status change use name set_task_obsolete with task, obsolete '
+                   'as a boolean, and reason; pause the workflow first, and mark obsolete only if no task depends on it. '
                    'Use tools/list to inspect schemas. Do not modify the context or staged request files directly. '
                    'Only call mutation tools when explicitly requested by the user. '
                    'Bridge command arguments: ' + json.dumps([sys.executable, helper, context]))
@@ -1362,6 +1479,7 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
         args.append('--skip-git-repo-check')
     sandbox = {
         'worker': 'workspace-write',
+        'intelligent_worker': 'workspace-write',
         'working_reviewer': 'workspace-write',
         'independent_reviewer': settings.get('independent_reviewer_sandbox', 'workspace-write'),
         'coordinator': 'workspace-write',
@@ -1381,7 +1499,7 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
     args += [*codex_speed_args(settings.get('speed', 'normal')),
              '--json', '--model', settings['model'], '-c', 'model_reasoning_effort=' + json.dumps(settings['reasoning_effort']),
              '-c', 'project_doc_max_bytes=0', '--output-last-message', str(output), '-']
-    if role == 'coordinator' and settings.get('tool_context'):
+    if role in ('coordinator', 'decision_maker') and settings.get('tool_context'):
         args[-1:-1] = ['-c', 'mcp_servers.task_orchestrator.command=' + json.dumps(Path(sys.executable).as_posix()),
                       '-c', 'mcp_servers.task_orchestrator.default_tools_approval_mode="approve"',
                       '-c', 'mcp_servers.task_orchestrator.args=' + json.dumps([(ROOT / 'internal/orchestrator_tools.py').as_posix(), settings['tool_context']])]
@@ -1469,6 +1587,10 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
                     notify_activity('activity', **activity_state)
                 if event.get('type') == 'item.completed' and item.get('type') == 'agent_message':
                     message_text = item.get('text', '')
+                    if phase == 'chat':
+                        message_text = strip_chat_role_heading(message_text, role)
+                    if not message_text.strip():
+                        continue
                     print(message_text, flush=True)
                     if activity_sink:
                         actions = activity.message_actions()
@@ -1490,6 +1612,8 @@ def call(command, role, prompt, settings, registry, registry_path, history, phas
         response = output.read_text(encoding='utf-8-sig') if output.exists() else ''
         attempt.update(status='completed', response=response, exit_code=code)
         save(attempt_path, attempt)
+        if phase == 'chat':
+            response = strip_chat_role_heading(response, role)
         return response
     except (BrokenPipeError, OSError) as exc:
         if settings.get('chat_cancel_event') is not None and settings['chat_cancel_event'].is_set():
@@ -1623,9 +1747,19 @@ def append_review_python(prompt, config, role):
     return prompt
 
 
-COORDINATOR_TOOL_INSTRUCTIONS = ('\nUse task_orchestrator tools to insert or reorder queued tasks or set their direct prerequisites if needed, then record one successful decide call. '
+COORDINATOR_TOOL_INSTRUCTIONS = ('\nUse task_orchestrator tools to insert or reorder queued tasks, set their direct prerequisites, or mark/unmark a task obsolete if needed, then record one successful decide call. '
+                                 'Mark a task obsolete only when no other task depends on it; use obsolete=false to restore an obsolete task. '
+                                 'If the current task is made obsolete, decide STOP. '
                                  'Include the task argument only for RESUME. If a tool call is rejected, correct it and retry. '
                                  'Your final prose is for humans only; Python will not parse it.')
+
+DECISION_MAKER_TOOL_INSTRUCTIONS = ('\nUse task_orchestrator tools directly to insert necessary tasks, set complete direct prerequisite lists, '
+                                    'or mark/unmark a task obsolete. When inserting, use a stable request_id, a clear title and instructions '
+                                    'with acceptance criteria, and an existing before_task ID. If a new task must precede the current task, '
+                                    'include it in the current task\'s complete depends list while preserving existing prerequisites. '
+                                    'Only create tasks needed to carry out your decision. '
+                                    'Mark a task obsolete only when no other task depends on it. Do not reorder tasks or call decide; '
+                                    'the orchestrator handles workflow continuation after your decision.')
 
 
 def missing_session_rollout(history, role, phase, session_id):
@@ -1663,9 +1797,16 @@ def invoke(command, role, prompt, config, registry, registry_path, history, phas
             decision = json.loads(decision_path.read_text(encoding='utf-8'))
             return decision['action'], decision['reason']
         context_path = history / 'tool-context.json'
-        save(context_path, {'config': config, 'history': str(history), 'decision_path': str(decision_path)})
+        save(context_path, {'config': config, 'history': str(history), 'decision_path': str(decision_path),
+                            'current_task': history.name.split('-', 1)[0]})
         settings['tool_context'] = context_path.as_posix()
         prompt += COORDINATOR_TOOL_INSTRUCTIONS
+    elif role == 'decision_maker' and phase == 'make_decision':
+        context_path = history / 'decision-tool-context.json'
+        save(context_path, {'config': config, 'history': str(history),
+                            'current_task': history.name.split('-', 1)[0], 'role': role})
+        settings['tool_context'] = context_path.as_posix()
+        prompt += DECISION_MAKER_TOOL_INSTRUCTIONS
     try:
         result = previous if previous is not None else call(command, role, prompt, settings, registry, registry_path, history, phase)
     except CallFailed as exc:
@@ -1702,10 +1843,9 @@ def invoke(command, role, prompt, config, registry, registry_path, history, phas
             raise RuntimeError('Coordinator did not record a decision after a retry; inspect its history and resume.')
         decision = json.loads(decision_path.read_text(encoding='utf-8'))
         return decision['action'], decision['reason']
-    decision_state = json.loads((history / 'state.json').read_text(encoding='utf-8')) if phase in ('make_decision', 'upgrade_decision') else {}
     statuses = ({'UPGRADE_APPROVED', 'UPGRADE_DECLINED'} if phase == 'upgrade_decision' else
-                {'PASS', 'BLOCKED'} if phase == 'make_decision' and decision_state.get('need_help_request') else
-                {'PASS'} if phase == 'make_decision' else
+                STATUSES - {'NEED_HELP'} if phase == 'intelligent_work' else
+                {'PASS', 'BLOCKED'} if phase == 'make_decision' else
                 STATUSES | {'CONTINUE_WORKER'} if phase == 'working_review' else
                 STATUSES if role == 'worker' or phase == 'reviewer_fix' else STATUSES - {'NEED_HELP'})
     parsed = parse_response(result, statuses)
@@ -1761,7 +1901,9 @@ def prepare_mode_phase(state, mode, requested_role, final_review_phase):
     phase = state['phase']
     if state.get('in_progress'):
         return
-    if phase in ('make_decision', 'upgrade_decision') or (phase == 'coordinator' and state.get('automatic_decision')):
+    if (phase in ('make_decision', 'upgrade_decision') or
+            (phase == 'intelligent_work' and state.get('need_help_request')) or
+            (phase == 'coordinator' and state.get('automatic_decision'))):
         return
     checkpoint = state.get('checkpoint_origin') if phase == 'coordinator' else phase
     review_phase = checkpoint in ('working_review', 'independent_review')
@@ -1803,7 +1945,7 @@ def decision_checkpoint(history, state):
 
 def workflow_prompt(config, args, task, history, state, phase, mode, final_review_phase, instruction):
     role = WORKFLOW_PHASES[phase]
-    need_help = phase == 'make_decision' and bool(state.get('need_help_request'))
+    need_help = phase == 'intelligent_work' and bool(state.get('need_help_request'))
     requester = WORKFLOW_PHASES.get(state.get('need_help_origin'), 'worker').replace('_', ' ') if need_help else None
     upgrade_decision = phase == 'upgrade_decision' and state.get('checkpoint_status') == 'UPGRADE'
     common = (f'Task file: {task}\nRead the task and relevant referenced material. Inspect the current working tree. '
@@ -1814,11 +1956,11 @@ def workflow_prompt(config, args, task, history, state, phase, mode, final_revie
                  'Decide whether to approve or decline the UPGRADE request. Start your final response with exactly '
                  'UPGRADE_APPROVED or UPGRADE_DECLINED on its own line, followed by the decision and rationale.\n'
                  if upgrade_decision else
-                 'Make the decision yourself and start your final response with exactly PASS on its own line, '
-                 'followed by the decision, rationale, task changes, and any proposed tasks and dependencies.\n'
+                 'Make the decision yourself and start your final response with PASS if resolved or BLOCKED if it cannot be completed safely, on its own line, '
+                 'followed by the decision, rationale, and task changes you applied.\n'
                  if phase == 'make_decision' else
                  'If required verification or other work cannot proceed, report BLOCKED with the reason, '
-                 'except when the access or help request instructions below call for UPGRADE or NEED_HELP. '
+                 'except when the specific instructions below call for another status. '
                  'If a decision is needed, including additional task proposals, report DECISION_REQUIRED with details. '
                  'Start your final response with exactly one supported status on its own line, '
                  'followed by a nonempty explanation with findings and verification.\n'))
@@ -1829,6 +1971,12 @@ def workflow_prompt(config, args, task, history, state, phase, mode, final_revie
         prompt = (f'Task file: {task}\nCurrent task history: {history}\n'
                   'Read applicable project instructions and task requirements, and inspect current changes. '
                   'Preserve unrelated changes; do not commit or edit files.\n' + instruction)
+        if state.get('checkpoint_status') == 'BLOCKED':
+            prompt += ('\n\nThe current checkpoint is BLOCKED. Read the attempts in the task history to determine which roles '
+                       'investigated this specific blocker and their results. Inspect the live tasks.json inventory under the '
+                       'configured history directory and follow dependency chains before selecting a ready independent task. '
+                       'Do not select the blocked task, a task depending on it, or a task with unmet prerequisites. '
+                       'The blocked task remains stopped when you choose RESUME.')
         prompt += '\n\n' + coordinator_config_instructions(config, getattr(args, 'config_path', None))
         if state.get('automatic_decision'):
             prompt += ('\n\nThe decision maker has made the decision below. Apply its task plan: use insert_task '
@@ -1844,17 +1992,18 @@ def workflow_prompt(config, args, task, history, state, phase, mode, final_revie
                    'specified operation genuinely requires full access and is suitably narrow. Otherwise decline it '
                    'and give a concrete alternative. Do not attempt the requested operation.\n'
                    'Request from the workflow role:\n' + state.get('checkpoint_detail', '[Exact UPGRADE request]'))
-    if role in ('worker', 'working_reviewer', 'independent_reviewer') and state.get('yolo_active'):
+    if role in ('worker', 'intelligent_worker', 'working_reviewer', 'independent_reviewer') and state.get('yolo_active'):
         prompt += ('\nYour full-access request was approved for this invocation only. Perform only the specific '
                    'operation described in the approval context, then stop using elevated access. Start your '
                    'final response with DOWNGRADE followed by what you completed. Do not continue other task work '
                    'in this invocation.\nApproved request:\n' + state.get('approved_upgrade_request', '') +
                    '\nApproval context:\n' + state.get('upgrade_approval_reason', ''))
-    elif role in ('worker', 'working_reviewer', 'independent_reviewer') and state.get('upgrade_declined'):
-        prompt += ('\nThe decision maker declined full access. Follow the UPGRADE_DECLINED explanation below and '
-                   'try its alternative approach. Stay within normal permissions. If you cannot make progress, '
-                   + 'You may request NEED_HELP as described below, or report BLOCKED if its alternative cannot resolve the obstacle.')
-    elif role in ('worker', 'working_reviewer', 'independent_reviewer'):
+    elif role in ('worker', 'intelligent_worker', 'working_reviewer', 'independent_reviewer') and state.get('upgrade_declined'):
+        prompt += ('\nThe full-access request was declined. Follow the UPGRADE_DECLINED explanation below and '
+                   'try another approach within your current permissions. If you cannot make progress, ' +
+                   ('report BLOCKED if the alternative cannot resolve the obstacle.' if role == 'intelligent_worker' else
+                    'you may request NEED_HELP as described below, or report BLOCKED if its alternative cannot resolve the obstacle.'))
+    elif role in ('worker', 'intelligent_worker', 'working_reviewer', 'independent_reviewer'):
         prompt += ('\nFor implementation, review, or verification: if a specific command fails because it requires '
                    'full access, do not retry it with elevated permissions yourself. End this invocation with '
                    'UPGRADE on the first line of your final response, followed by the exact operation, command, '
@@ -1887,11 +2036,11 @@ def workflow_prompt(config, args, task, history, state, phase, mode, final_revie
         prompt += ('\nHelp request from ' + requester + ':\n' + state['need_help_request'])
     prompt += '\nPrevious findings:\n' + (state['feedback'] or '(none)')
     if role in ('worker', 'working_reviewer', 'independent_reviewer'):
-        prompt += ('\nIf you are stuck after reasonable attempts, you may request in-depth help from the decision maker. '
+        prompt += ('\nIf you are stuck after reasonable attempts, you may request in-depth help from the intelligent worker. '
                    'End this invocation with NEED_HELP on the first line of your final response. Then describe the '
-                   'problem, the approaches you tried and their results, and ask the decision maker to investigate, '
+                   'problem, the approaches you tried and their results, and ask the intelligent worker to investigate, '
                    'test possible solutions, and solve it if possible. The orchestrator will route the request and '
-                   'resume you after the decision maker reports PASS; use BLOCKED only for other obstacles.')
+                   'resume you after the intelligent worker reports PASS; use BLOCKED only for other obstacles.')
     return prompt
 
 
@@ -1971,10 +2120,33 @@ def execute_task(args, config, task, history_root):
                          if decision_registry_path.exists() else {'roles': {}})
     mode = workflow_mode(config)
     retargeted_upgrade_messages = []
+    retargeted_help_messages = []
     if state_path.exists():
         state = json.loads(state_path.read_text(encoding='utf-8'))
         if state.get('in_progress'):
             mode = state.get('active_workflow_mode', 'rigorous')
+        legacy_help_phase = state.get('phase') == 'make_decision'
+        if state.get('need_help_request'):
+            if legacy_help_phase:
+                state['phase'] = 'intelligent_work'
+            elif state.get('phase') == 'stopped' and state.get('stopped_phase') == 'make_decision':
+                state['stopped_phase'] = 'intelligent_work'
+                legacy_help_phase = True
+            elif state.get('phase') == 'upgrade_decision' and state.get('checkpoint_origin') == 'make_decision':
+                state['checkpoint_origin'] = 'intelligent_work'
+            if legacy_help_phase:
+                state['in_progress'] = False
+                state.pop('agent_result', None)
+                delivery = state.get('delivery')
+                if delivery:
+                    retargeted_help_messages = list(delivery.get('ids', []))
+                    for message in delivery.get('messages', []):
+                        message['role'] = 'intelligent_worker'
+                    delivery.pop('result', None)
+                    delivery.pop('decision_retry', None)
+                    delivery['attempt_after'] = max(
+                        (int(p.name[:4]) for p in history.glob('[0-9][0-9][0-9][0-9]-attempt.json')), default=0)
+                save(state_path, state)
         if state.get('phase') == 'coordinator' and state.get('checkpoint_status') == 'UPGRADE':
             # Recover older checkpoints that routed UPGRADE decisions through the coordinator's tool call.
             delivery = state.get('delivery')
@@ -1993,6 +2165,10 @@ def execute_task(args, config, task, history_root):
         if state['phase'] == 'stopped' and args.resume_task:
             stop_reason = state.pop('stop_reason', None)
             state['phase'] = state.get('stopped_phase', 'working_review')
+            if stop_reason == 'decision_required':
+                state.pop('checkpoint_origin', None)
+                state.pop('checkpoint_status', None)
+                state.pop('checkpoint_detail', None)
             if stop_reason != 'elevation_disabled':
                 state['worker_loops'] = 0
                 state['worker_handoffs'] = 0
@@ -2048,8 +2224,18 @@ def execute_task(args, config, task, history_root):
             state['feedback'] = decision_detail
             state['phase'] = 'make_decision'
             save(state_path, state)
-    if mode == 'implement_only' and requested_role not in (None, 'worker'):
-        raise ValueError('Implementation only runs the worker. Choose a review mode to start reviewers.')
+    elif (not config.get('auto_decide', False) and not requested_role
+          and state['phase'] == 'coordinator'
+          and state.get('checkpoint_status') == 'DECISION_REQUIRED'
+          and not state.get('in_progress')):
+        state['phase'] = 'stopped'
+        state['stopped_phase'] = state.get('checkpoint_origin', 'working_review')
+        state['stop_reason'] = 'decision_required'
+        state['feedback'] = ('A decision is required. The workflow is paused for user intervention.\n' +
+                             state.get('checkpoint_detail', ''))
+        save(state_path, state)
+    if mode == 'implement_only' and requested_role not in (None, 'worker', 'intelligent_worker'):
+        raise ValueError('Implementation only runs a worker. Choose a review mode to start reviewers.')
     next_final_review = 'independent_review' if independent_reviewer_enabled(config) else 'working_review'
     if (requested_role == 'independent_reviewer' and next_final_review == 'working_review'
             and not (state.get('in_progress') and state['phase'] == 'independent_review')):
@@ -2069,6 +2255,7 @@ def execute_task(args, config, task, history_root):
         if not state.get('in_progress') and saved_role != requested_role:
             old_phase = state['phase']
             state['phase'] = {'worker': 'worker_fix' if state.get('feedback') else 'implement',
+                              'intelligent_worker': 'intelligent_work',
                               'working_reviewer': 'working_review', 'independent_reviewer': 'independent_review',
                               'coordinator': 'coordinator'}[requested_role]
             state.setdefault('role_selections', []).append({'from_phase': old_phase, 'phase': state['phase'], 'role': requested_role})
@@ -2081,12 +2268,13 @@ def execute_task(args, config, task, history_root):
         args._console_control = control
         if sys.stdin.isatty():
             threading.Thread(target=control.read_console, daemon=True).start()
-    if retargeted_upgrade_messages:
-        retargeted_ids = set(retargeted_upgrade_messages)
+    if retargeted_upgrade_messages or retargeted_help_messages:
+        retargeted_roles = {message_id: 'decision_maker' for message_id in retargeted_upgrade_messages}
+        retargeted_roles.update({message_id: 'intelligent_worker' for message_id in retargeted_help_messages})
         with control.lock:
             for message in control.data['messages']:
-                if message['id'] in retargeted_ids:
-                    message['role'] = 'decision_maker'
+                if message['id'] in retargeted_roles:
+                    message['role'] = retargeted_roles[message['id']]
             control.persist()
     _workflow_events.control = control
     with control.lock:
@@ -2106,8 +2294,7 @@ def execute_task(args, config, task, history_root):
         phase = state['phase']
         role = WORKFLOW_PHASES[phase]
         phase_prompts = load_agent_prompts(config)['phases']
-        prompt_key = ('make_decision_help' if phase == 'make_decision' and state.get('need_help_request') else
-                      'make_decision_upgrade' if phase == 'upgrade_decision' and state.get('checkpoint_status') == 'UPGRADE' else
+        prompt_key = ('make_decision_upgrade' if phase == 'upgrade_decision' and state.get('checkpoint_status') == 'UPGRADE' else
                       phase)
         instruction = phase_prompts[prompt_key]
         with control.lock:
@@ -2165,7 +2352,7 @@ def execute_task(args, config, task, history_root):
         if 'agent_result' not in state and not state.get('delivery'):
             control.bind_upgrade_approval(state, state_path, role, task.name)
             invocation_config = dict(config)
-            invocation_config['codex_yolo'] = (role in ('worker', 'working_reviewer', 'independent_reviewer') and
+            invocation_config['codex_yolo'] = (role in ('worker', 'intelligent_worker', 'working_reviewer', 'independent_reviewer') and
                                                 state.get('yolo_active', False) and
                                                 (config.get('allow_temporary_elevation', False) or
                                                  state.get('user_approved_upgrade', False)))
@@ -2212,7 +2399,7 @@ def execute_task(args, config, task, history_root):
                         save(state_path, state)
                 control.bind_upgrade_approval(state, state_path, role, task.name)
                 invocation_config = dict(config)
-                invocation_config['codex_yolo'] = (role in ('worker', 'working_reviewer', 'independent_reviewer') and
+                invocation_config['codex_yolo'] = (role in ('worker', 'intelligent_worker', 'working_reviewer', 'independent_reviewer') and
                                                     state.get('yolo_active', False) and
                                                     (config.get('allow_temporary_elevation', False) or
                                                      state.get('user_approved_upgrade', False)))
@@ -2254,16 +2441,16 @@ def execute_task(args, config, task, history_root):
                 state['last_worker_report'] = detail
             elif phase == 'working_review':
                 state.pop('last_worker_report', None)
-            if phase in ('implement', 'worker_fix', 'reviewer_fix'):
+            if phase in ('implement', 'worker_fix', 'reviewer_fix', 'intelligent_work'):
                 state['review_complete'] = state['tests_complete'] = False
                 if status != 'DOWNGRADE':
                     state['implementation_complete'] = status == 'PASS'
-            elevated_call = bool(role in ('worker', 'working_reviewer', 'independent_reviewer') and state.pop('yolo_active', False))
+            elevated_call = bool(role in ('worker', 'intelligent_worker', 'working_reviewer', 'independent_reviewer') and state.pop('yolo_active', False))
             if elevated_call:
                 state.pop('approved_upgrade_request', None)
                 state.pop('upgrade_approval_reason', None)
                 state.pop('user_approved_upgrade', None)
-            if role in ('worker', 'working_reviewer', 'independent_reviewer'):
+            if role in ('worker', 'intelligent_worker', 'working_reviewer', 'independent_reviewer'):
                 state.pop('upgrade_declined', None)
             if elevated_call and status == 'DOWNGRADE':
                 state['upgrade_declined'] = False
@@ -2278,11 +2465,17 @@ def execute_task(args, config, task, history_root):
                 state['phase'] = phase
             elif (status == 'UPGRADE' and
                   ((role == 'worker' and phase in ('implement', 'worker_fix')) or
+                   (role == 'intelligent_worker' and phase == 'intelligent_work') or
                    (role == 'working_reviewer' and phase in ('working_review', 'reviewer_fix')) or
                    (role == 'independent_reviewer' and phase == 'independent_review'))):
                 state['upgrade_declined'] = False
                 user_approval = state.pop('user_upgrade_approval', None)
-                if user_approval:
+                if not config.get('allow_temporary_elevation', False):
+                    state['upgrade_declined'] = True
+                    state['feedback'] = UPGRADE_DISABLED_FEEDBACK + '\nOriginal request: ' + detail
+                    state['phase'] = phase
+                    emit_workflow_event('system', 'Full-access request declined because temporary escalation is disabled; returning to the requesting role.')
+                elif user_approval:
                     state['yolo_active'] = True
                     state['user_approved_upgrade'] = True
                     state['approved_upgrade_request'] = detail
@@ -2291,13 +2484,6 @@ def execute_task(args, config, task, history_root):
                                          'Perform only the requested operation, then return DOWNGRADE.')
                     state['phase'] = phase
                     emit_workflow_event('system', 'UPGRADE request approved by the user.')
-                elif not config.get('allow_temporary_elevation', False):
-                    message = ELEVATION_DISABLED_MESSAGE
-                    state['phase'] = 'stopped'
-                    state['stopped_phase'] = phase
-                    state['stop_reason'] = 'elevation_disabled'
-                    state['feedback'] = message + '\nOriginal request: ' + detail
-                    emit_workflow_event('system', message)
                 else:
                     state['checkpoint_origin'] = phase
                     state['checkpoint_status'] = 'UPGRADE'
@@ -2322,11 +2508,10 @@ def execute_task(args, config, task, history_root):
                         emit_workflow_event('system', 'Decision maker approved one full-access role invocation.')
                     else:
                         state['yolo_active'] = False
-                        state['stop_reason'] = 'elevation_disabled'
-                        state['stopped_phase'] = origin
-                        state['phase'] = 'stopped'
-                        state['feedback'] = ELEVATION_DISABLED_MESSAGE + '\nOriginal request: ' + upgrade_request
-                        emit_workflow_event('system', ELEVATION_DISABLED_MESSAGE)
+                        state['upgrade_declined'] = True
+                        state['phase'] = origin
+                        state['feedback'] = UPGRADE_DISABLED_FEEDBACK + '\nOriginal request: ' + upgrade_request
+                        emit_workflow_event('system', 'Full-access request declined because temporary escalation is disabled; returning to the requesting role.')
                 elif status == 'UPGRADE_DECLINED':
                     state['yolo_active'] = False
                     state['upgrade_declined'] = True
@@ -2337,7 +2522,7 @@ def execute_task(args, config, task, history_root):
                     state['yolo_active'] = False
                     state['phase'] = 'stopped'
                     state['feedback'] = 'Full access request was not approved. ' + detail
-            elif mode == 'tests_only' and phase not in ('make_decision', 'coordinator') and status not in ('BLOCKED', 'DECISION_REQUIRED', 'NEED_HELP'):
+            elif mode == 'tests_only' and phase not in ('make_decision', 'intelligent_work', 'coordinator') and status not in ('BLOCKED', 'DECISION_REQUIRED', 'NEED_HELP'):
                 if status == 'PASS':
                     state['tests_complete'] = True
                     state['phase'] = 'done' if state.get('review_complete') else 'deferred'
@@ -2348,9 +2533,11 @@ def execute_task(args, config, task, history_root):
                 state['phase'] = 'deferred'
             elif phase == 'working_review' and status == 'CONTINUE_WORKER':
                 if state.get('worker_continuations', 0) >= config['max_worker_loops']:
-                    state['checkpoint_origin'] = phase
                     state['feedback'] = 'Working review cycle limit reached. Unfinished work:\n' + detail
-                    state['phase'] = 'stopped' if state.get('coordinator_interventions', 0) >= 1 else 'coordinator'
+                    state['phase'] = 'stopped'
+                    state['stopped_phase'] = phase
+                    state['stop_reason'] = 'review_limit'
+                    emit_workflow_event('system', 'Working review continuation limit reached; stopping for user intervention.')
                 else:
                     state['worker_continuations'] = state.get('worker_continuations', 0) + 1
                     state['fix_origin'] = phase
@@ -2389,6 +2576,8 @@ def execute_task(args, config, task, history_root):
                 elif status == 'STOP':
                     state['phase'] = 'stopped'
                 elif status.startswith('RESUME '):
+                    record_blocked_route(base, history, state, task, status, detail, mode, args,
+                                         config.get('completed_file'))
                     state['phase'] = 'stopped'
                     state['requested_resume'] = status.split(' ', 1)[1]
                 else:
@@ -2406,44 +2595,92 @@ def execute_task(args, config, task, history_root):
                             phase = state['phase']
                             state['phase'] = 'stopped'
                             state['feedback'] += '\nWaiting for prerequisites: ' + ', '.join(unmet)
-            elif phase == 'make_decision':
+            elif phase == 'intelligent_work':
                 if state.get('need_help_request'):
                     origin = state.pop('need_help_origin', 'implement')
                     request = state.pop('need_help_request')
                     requester = WORKFLOW_PHASES.get(origin, 'worker').replace('_', ' ')
                     if status == 'PASS':
-                        state['feedback'] = (f'The decision maker solved the {requester} help request. Apply the solution, '
+                        state['feedback'] = (f'The intelligent worker solved the {requester} help request. Inspect its changes, '
                                              'continue the original task, and do not repeat completed work.\n'
-                                             'Help request:\n' + request + '\nDecision maker solution:\n' + detail)
+                                             'Help request:\n' + request + '\nIntelligent worker solution:\n' + detail)
                         state['phase'] = origin
-                        emit_workflow_event('system', f'Decision maker solved the help request; resuming the {requester}.')
+                        emit_workflow_event('system', f'Intelligent worker solved the help request; resuming the {requester}.')
                     else:
                         state['phase'] = 'stopped'
                         state['stopped_phase'] = origin
-                        state['feedback'] = (f'Decision maker could not solve the {requester} help request.\n'
-                                             'Help request:\n' + request + '\nDecision maker findings:\n' + detail)
+                        state['feedback'] = (f'Intelligent worker could not solve the {requester} help request.\n'
+                                             'Help request:\n' + request + '\nIntelligent worker findings:\n' + detail)
                 elif status == 'PASS':
-                    state['phase'] = 'coordinator'
-                    state['automatic_decision'] = detail
-                    state['feedback'] = 'Automatic decision: ' + detail
-                    emit_workflow_event('system', 'Decision maker resolved the question; coordinator is applying the plan.')
+                    state['last_worker_report'] = detail
+                    state['implementation_complete'] = True
+                    state['phase'] = 'deferred' if mode == 'implement_only' else 'working_review'
+                    emit_workflow_event('system', 'Intelligent worker completed implementation; continuing with review.')
                 else:
                     state['phase'] = 'stopped'
+                    state['stopped_phase'] = phase
+                    state['feedback'] = 'Intelligent worker could not complete the requested work.\n' + detail
+            elif phase == 'make_decision':
+                if status == 'PASS':
+                    origin = state.pop('decision_origin', 'working_review')
+                    state.pop('automatic_decision', None)
+                    state.pop('checkpoint_status', None)
+                    state.pop('checkpoint_detail', None)
+                    state.pop('checkpoint_origin', None)
+                    state['feedback'] = 'Automatic decision and task changes: ' + detail
+                    _, entries = inventory(task.parent, history_root, config.get('completed_file'))
+                    current_entry = workflow_task_by_id(entries, task.name.split('-', 1)[0])
+                    if current_entry['status'] == 'obsolete':
+                        state['phase'] = 'stopped'
+                        state['stopped_phase'] = origin
+                        state['stop_reason'] = 'task_obsolete'
+                        state['feedback'] += '\nThe current task was marked obsolete; stopping without resuming it.'
+                        emit_workflow_event('system', 'Decision maker marked the current task obsolete; workflow stopped.')
+                    else:
+                        waiting = dependency_graph(
+                            entries,
+                            allow_partial_dependencies=getattr(args, 'allow_partial_dependencies', False),
+                            mode=mode,
+                        )
+                        unmet = waiting[task_id(task.name.split('-', 1)[0])]
+                        if unmet:
+                            state['phase'] = 'stopped'
+                            state['stopped_phase'] = origin
+                            state['auto_waiting_prerequisites'] = True
+                            state['auto_resume_phase'] = origin
+                            state['feedback'] += '\nWaiting for prerequisites: ' + ', '.join(unmet)
+                            emit_workflow_event('system', 'Decision maker added prerequisites; running them before resuming the task.')
+                        else:
+                            state['phase'] = origin
+                            emit_workflow_event('system', 'Decision maker resolved the question and applied task changes; resuming the original role.')
+                else:
+                    state['phase'] = 'stopped'
+                    state['stopped_phase'] = 'make_decision'
+                    state['stop_reason'] = 'decision_required'
                     state['feedback'] = 'Automatic decision could not be completed: ' + detail
             elif status == 'DECISION_REQUIRED' and config.get('auto_decide', False):
                 state['decision_origin'] = phase
                 state['auto_decisions'] = state.get('auto_decisions', 0) + 1
                 state['phase'] = 'make_decision'
                 emit_workflow_event('system', 'Decision required; requesting an automatic decision.')
+            elif status == 'DECISION_REQUIRED':
+                state['checkpoint_origin'] = phase
+                state['checkpoint_status'] = status
+                state['checkpoint_detail'] = detail
+                state['stopped_phase'] = phase
+                state['stop_reason'] = 'decision_required'
+                state['feedback'] = 'A decision is required. The workflow is paused for user intervention.\n' + detail
+                state['phase'] = 'stopped'
+                emit_workflow_event('system', 'Decision required; workflow paused for user intervention.')
             elif (status == 'NEED_HELP' and
                   ((role == 'worker' and phase in ('implement', 'worker_fix')) or
                    (role == 'working_reviewer' and phase in ('working_review', 'reviewer_fix')) or
                    (role == 'independent_reviewer' and phase == 'independent_review'))):
                 state['need_help_origin'] = phase
                 state['need_help_request'] = detail
-                state['phase'] = 'make_decision'
-                emit_workflow_event('system', f'{role.replace("_", " ").title()} requested in-depth help; asking the decision maker to investigate and try solutions.')
-            elif status in ('BLOCKED', 'DECISION_REQUIRED'):
+                state['phase'] = 'intelligent_work'
+                emit_workflow_event('system', f'{role.replace("_", " ").title()} requested in-depth help; asking the intelligent worker to investigate and try solutions.')
+            elif status == 'BLOCKED':
                 state['checkpoint_origin'] = phase
                 state['checkpoint_status'] = status
                 state['checkpoint_detail'] = detail
@@ -2468,9 +2705,11 @@ def execute_task(args, config, task, history_root):
                     state['fix_origin'] = phase
                     state['phase'] = 'reviewer_fix'
                 elif state['worker_loops'] >= config['max_worker_loops']:
-                    state['checkpoint_origin'] = phase
                     state['feedback'] = 'Working review cycle limit reached. Findings:\n' + detail
-                    state['phase'] = 'stopped' if state.get('coordinator_interventions', 0) >= 1 else 'coordinator'
+                    state['phase'] = 'stopped'
+                    state['stopped_phase'] = phase
+                    state['stop_reason'] = 'review_limit'
+                    emit_workflow_event('system', 'Working review cycle limit reached; stopping for user intervention.')
                 else:
                     state['worker_loops'] += 1
                     state['fix_origin'] = phase
@@ -2479,9 +2718,11 @@ def execute_task(args, config, task, history_root):
                 if status == 'PASS':
                     state['phase'] = 'done'
                 elif state['reviewer_loops'] >= config['max_reviewer_loops']:
-                    state['checkpoint_origin'] = phase
                     state['feedback'] = 'Independent review cycle limit reached. Findings:\n' + detail
-                    state['phase'] = 'stopped' if state.get('coordinator_interventions', 0) >= 1 else 'coordinator'
+                    state['phase'] = 'stopped'
+                    state['stopped_phase'] = phase
+                    state['stop_reason'] = 'review_limit'
+                    emit_workflow_event('system', 'Independent review cycle limit reached; stopping for user intervention.')
                 else:
                     state['reviewer_loops'] += 1
                     state['fix_origin'] = phase
@@ -2645,6 +2886,8 @@ def inventory(folder, history_root, completed_file=None):
     prior = {entry['file']: entry for entry in saved.get('tasks', [])}
     entries = []
     for _, _, _, path in tasks:
+        old = prior.get(path.name, {})
+        old_obsolete = old.get('obsolete') is True or old.get('status') == 'obsolete'
         state_path = base / path.stem / 'state.json'
         state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else None
         if state:
@@ -2654,16 +2897,15 @@ def inventory(folder, history_root, completed_file=None):
             else:
                 status = 'finished' if phase == 'done' else 'stopped' if phase == 'stopped' else 'running'
         else:
-            old = prior.get(path.name, {})
             phase = old.get('phase')
-            status = 'partial' if old.get('status') == 'partial' else 'finished' if path.name in completed else old.get('status', 'not_started')
-        old = prior.get(path.name, {})
+            old_status = old.get('status_before_obsolete', 'not_started') if old_obsolete else old.get('status', 'not_started')
+            status = 'partial' if old_status == 'partial' else 'finished' if path.name in completed else old_status
         sort_key = old.get('sort_key', len(entries) * 1000 + 1000)
         if type(sort_key) is not int:
             raise ValueError(f'Invalid sort_key for {path.name}; use an integer')
         entry = {'id': path.name.split('-', 1)[0], 'file': path.name,
                  'sort_key': sort_key, 'status': status, 'phase': phase}
-        if state and status != 'finished' and state.get('implementation_complete'):
+        if state and status != 'finished' and not old_obsolete and state.get('implementation_complete'):
             entry.update(pending_verification(state))
         if status != 'finished' and 'remaining' in old:
             entry['remaining'] = old['remaining']
@@ -2671,6 +2913,10 @@ def inventory(folder, history_root, completed_file=None):
             entry['depends'] = old['depends']
         if status == 'partial' and (not isinstance(entry.get('remaining'), str) or not entry['remaining'].strip()):
             raise ValueError(f'Partial task {path.name} requires a nonempty remaining description')
+        if old_obsolete:
+            entry['status_before_obsolete'] = status
+            entry['obsolete'] = True
+            entry['status'] = 'obsolete'
         entries.append(entry)
     entries.sort(key=lambda entry: (entry['sort_key'], task_id(entry['id'])))
     return base, entries
@@ -2707,7 +2953,7 @@ def validate_task_group_assignments(config, folder, history_root, completed_file
     if unknown:
         raise ValueError('Task session groups: task IDs do not exist: ' + ', '.join(unknown))
     missing = [entry['id'] for entry in entries
-               if entry['status'] != 'finished' and task_id(entry['id']) not in grouped]
+               if entry['status'] not in ('finished', 'obsolete') and task_id(entry['id']) not in grouped]
     if missing:
         raise ValueError('Task session groups: every unfinished task must belong to a group: ' + ', '.join(missing))
 
@@ -2762,6 +3008,8 @@ def execute(args):
         task_history = base / Path(stopped[0]['file']).stem
         raise RuntimeError(f"Task {stopped[0]['file']} is stopped; inspect its history before continuing\nHistory: {task_history}")
     def run_task(entry):
+        if entry['status'] == 'obsolete':
+            raise ValueError(f"Task {entry['id']} is obsolete; clear its obsolete status before running it.")
         if use_dependencies:
             _, current_entries = inventory(folder, history_root, config.get('completed_file'))
             waiting = dependency_graph(current_entries, allow_partial_dependencies=allow_partial_dependencies,
@@ -2989,8 +3237,8 @@ def create_console_control(args, config):
             if not matches:
                 raise ValueError(f'Task {identifier} was not found.')
             selected = matches[0]
-            if selected['status'] == 'finished':
-                raise ValueError(f"Task {selected['id']} is already finished.")
+            if selected['status'] in ('finished', 'obsolete'):
+                raise ValueError(f"Task {selected['id']} is {selected['status']}.")
             with control.lock:
                 control.data['pause'] = False
                 control.data.pop('pause_after_role', None)
@@ -3054,6 +3302,8 @@ def create_console_control(args, config):
                 entries = entries[:entries.index(boundary) + 1]
             selected = []
             for entry in entries:
+                if entry['status'] == 'obsolete':
+                    continue
                 path = base / Path(entry['file']).stem / 'state.json'
                 if not path.is_file():
                     continue
@@ -3139,7 +3389,7 @@ def create_console_control(args, config):
                 elif len(matches) > 1:
                     raise ValueError('Several tasks need attention; specify a task number.')
             if role:
-                if not matches or matches[0]['status'] == 'finished':
+                if not matches or matches[0]['status'] in ('finished', 'obsolete'):
                     raise ValueError('No matching unfinished task; specify an unfinished task number.')
                 selected = matches[0]
         except (OSError, ValueError, RuntimeError) as exc:
@@ -3202,8 +3452,8 @@ def create_console_control(args, config):
             selected = None
             if task:
                 selected = workflow_task_by_id(entries, task)
-                if selected['status'] == 'finished':
-                    raise ValueError(f'Task {task} is already finished.')
+                if selected['status'] in ('finished', 'obsolete'):
+                    raise ValueError(f"Task {task} is {selected['status']}.")
             elif resume:
                 selected = latest_workflow_task(base, entries, args, config)
                 if not selected:

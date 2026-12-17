@@ -6,7 +6,8 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from agent_orchestrator import dependency_graph, inventory, save, save_inventory, task_id
+from agent_orchestrator import inventory, save, save_inventory, task_id, workflow_task_by_id
+from internal.task_mutations import TASK_MUTATION_NAMES, TASK_MUTATION_TOOLS, apply_task_mutation
 
 
 def schema(properties, required):
@@ -20,12 +21,12 @@ TOOLS = [
     {'name': 'reorder_task', 'description': 'Move a queued task immediately before another queued task. Both must be not_started or partial. Reuse request_id when retrying.',
      'inputSchema': schema({'request_id': TEXT, 'task': TEXT, 'before_task': TEXT, 'reason': TEXT},
                            ['request_id', 'task', 'before_task', 'reason'])},
-    {'name': 'set_dependencies', 'description': 'Replace an unfinished task’s direct prerequisite IDs. Use an empty list to clear them. Fix dependencies before deciding whether to continue or switch tasks.',
-     'inputSchema': schema({'task': TEXT, 'depends': {'type': 'array', 'items': TEXT}, 'reason': TEXT},
-                           ['task', 'depends', 'reason'])},
+    *TASK_MUTATION_TOOLS,
     {'name': 'decide', 'description': 'Record exactly one coordinator decision for this checkpoint.',
      'inputSchema': schema({'action': {'type': 'string', 'enum': ['CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP', 'RESUME']}, 'task': {'type': 'string'}, 'reason': TEXT}, ['action', 'reason'])},
 ]
+DECISION_MAKER_TOOL_NAMES = {'insert_task', 'set_dependencies', 'set_task_obsolete'}
+DECISION_MAKER_TOOLS = [tool for tool in TOOLS if tool['name'] in DECISION_MAKER_TOOL_NAMES]
 
 
 def next_task_number(entries):
@@ -84,30 +85,20 @@ def handle(context, name, arguments):
     spec = definition['inputSchema']
     if set(arguments) - set(spec['properties']) or set(spec['required']) - set(arguments):
         raise ValueError('Unexpected or missing arguments')
+    if name in TASK_MUTATION_NAMES:
+        return apply_task_mutation(context, name, arguments, (base, entries))
     if any(not isinstance(value, str) or not value.strip() for key, value in arguments.items() if key != 'depends'):
         raise ValueError('Arguments must be nonempty strings')
-    if name == 'set_dependencies':
-        identifier = task_id(arguments['task'])
-        task = next((entry for entry in entries if task_id(entry['id']) == identifier), None)
-        if task is None or task['status'] == 'finished':
-            raise ValueError('set_dependencies requires an existing unfinished task')
-        previous = task.get('depends', [])
-        task['depends'] = arguments['depends']
-        dependency_graph(entries)
-        result = {'task': task['id'], 'depends': task['depends']}
-        if previous != task['depends']:
-            change = {**result, 'previous': previous, 'reason': arguments['reason']}
-            key = hashlib.sha256(json.dumps(change, sort_keys=True).encode()).hexdigest()
-            save(history / 'dependency-edits' / (key + '.json'), change)
-        save_inventory(base, folder, entries)
-        return result
     if name == 'decide':
         action = arguments['action']
         if action not in ('CONTINUE_WORKER', 'CONTINUE_REVIEWER', 'STOP', 'RESUME'):
             raise ValueError('Invalid action')
+        current_task = context.get('current_task')
+        if current_task and workflow_task_by_id(entries, current_task)['status'] == 'obsolete' and action != 'STOP':
+            raise ValueError('The current task is obsolete; decide STOP.')
         if action == 'RESUME':
             target = task_id(arguments.get('task', ''))
-            if not any(task_id(entry['id']) == target and entry['status'] != 'finished' for entry in entries):
+            if not any(task_id(entry['id']) == target and entry['status'] not in ('finished', 'obsolete') for entry in entries):
                 raise ValueError('RESUME requires an existing unfinished task')
             action += ' ' + arguments['task']
         elif 'task' in arguments:
@@ -181,7 +172,15 @@ def serve(context, name, tools, handler):
 
 def main():
     context = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-    serve(context, 'task-orchestrator', TOOLS, handle)
+    tools = DECISION_MAKER_TOOLS if context.get('role') == 'decision_maker' else TOOLS
+    allowed = {tool['name'] for tool in tools}
+
+    def handle_allowed(selected_context, name, arguments):
+        if name not in allowed:
+            raise ValueError(f'Tool {name} is not available to {selected_context.get("role", "coordinator")}')
+        return handle(selected_context, name, arguments)
+
+    serve(context, 'task-orchestrator', tools, handle_allowed)
 
 
 if __name__ == '__main__':
